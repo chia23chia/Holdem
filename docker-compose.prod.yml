@@ -79,6 +79,7 @@ services:
       - "443:443/udp"    # HTTP/3
     volumes:
       - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - /home/ubuntu/travel:/srv/travel:ro   # Travle static sites (/tohoku/)
       - caddy_data:/data
       - caddy_config:/config
     depends_on:

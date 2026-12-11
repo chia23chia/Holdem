@@ -23,6 +23,13 @@ alan-holdem.duckdns.org {
   # Optional server health probe.
   reverse_proxy /health server:3001
 
+  # Static travel notes (Travle repo, deployed by site/deploy.sh to ~/travel/tohoku).
+  redir /tohoku /tohoku/
+  handle_path /tohoku/* {
+    root * /srv/travel/tohoku
+    file_server
+  }
+
   # Everything else → Next.js.
   reverse_proxy web:3000
 
