@@ -4,9 +4,15 @@
 // Scope: side-pot math and blind escalation — the two places where a silent
 // regression would quietly make a player feel cheated. endWithShowdown
 // integration coverage is deferred (needs real card fixtures + pokersolver).
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it } from 'vitest';
 import { blindsForLevel, computeSidePots } from '@holdem/shared';
-import { buildSidePots, type Player } from './hands.js';
+import {
+  applyAction,
+  buildSidePots,
+  clearRoomState,
+  startHand,
+  type Player,
+} from './hands.js';
 import type { Card } from '@holdem/shared';
 
 // Minimal player builder — only the fields buildSidePots actually reads.
@@ -188,5 +194,79 @@ describe('computeSidePots (shared)', () => {
     expect(layers[1].amount).toBe(200);
     expect(layers[1].eligibleNames.sort()).toEqual(['Deep', 'Other']);
     expect(layers[1].eligibleNames).not.toContain('Short');
+  });
+});
+
+// Short blinds used to end the hand before the remaining player could decide,
+// taking a call/fold choice away from them (and freezing the room).
+describe('startHand with all-in blinds (blinds 5/10, seat 1 deals)', () => {
+  const ROOM = 'test-room';
+  afterEach(() => clearRoomState(ROOM));
+  const deal = (...stacks: number[]) =>
+    startHand(
+      ROOM,
+      stacks.map((chipsAtTable, i) => ({
+        seat: i + 1,
+        userId: `u${i + 1}`,
+        name: `P${i + 1}`,
+        chipsAtTable,
+      })),
+      5,
+      10,
+      30,
+      1,
+    );
+  const totalChips = (players: Player[]) =>
+    players.reduce((sum, pl) => sum + pl.chips, 0);
+
+  it('heads-up: SB still chooses when the BB is all-in for more', () => {
+    const hand = deal(1000, 10);
+    expect(hand.phase).toBe('preflop');
+    expect(hand.currentPlayerIdx).toBe(0);
+    expect(hand.deadline).not.toBeNull();
+
+    expect(applyAction(ROOM, 'u1', { type: 'call' })).toMatchObject({
+      ok: true,
+      ended: true,
+    });
+    expect(hand.endResult?.reason).toBe('showdown');
+    expect(hand.players.map((pl) => pl.totalBet)).toEqual([10, 10]);
+    expect(totalChips(hand.players)).toBe(1010);
+  });
+
+  it('heads-up: SB can fold to an all-in BB', () => {
+    const hand = deal(1000, 10);
+    applyAction(ROOM, 'u1', { type: 'fold' });
+    expect(hand.endResult?.reason).toBe('fold-out');
+    expect(hand.players.map((pl) => pl.chips)).toEqual([995, 15]);
+  });
+
+  it('three-handed: the dealer still acts when both blinds are all-in', () => {
+    const hand = deal(1000, 5, 10);
+    expect(hand.phase).toBe('preflop');
+    expect(hand.currentPlayerIdx).toBe(0);
+
+    applyAction(ROOM, 'u1', { type: 'fold' });
+    expect(hand.endResult?.reason).toBe('showdown');
+    expect(hand.players[0].chips).toBe(1000);
+    expect(totalChips(hand.players)).toBe(1015);
+  });
+
+  it('runs out immediately when the live player already covers the all-in', () => {
+    const shortSb = deal(5, 1000);
+    expect(shortSb.phase).toBe('ended');
+    expect(totalChips(shortSb.players)).toBe(1005);
+    clearRoomState(ROOM);
+
+    const shortBb = deal(1000, 3);
+    expect(shortBb.phase).toBe('ended');
+    expect(totalChips(shortBb.players)).toBe(1003);
+  });
+
+  it('others owe the full big blind when the BB posts short', () => {
+    const hand = deal(1000, 1000, 3);
+    expect(hand.currentBet).toBe(10);
+    applyAction(ROOM, 'u1', { type: 'call' });
+    expect(hand.players[0].totalBet).toBe(10);
   });
 });

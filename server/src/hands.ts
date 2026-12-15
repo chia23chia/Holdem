@@ -299,7 +299,12 @@ export function startHand(
   const bbIdx = nextOccupiedIdx(hand, sbIdx);
   postBlind(hand, sbIdx, smallBlind);
   postBlind(hand, bbIdx, bigBlind);
-  hand.currentBet = players[bbIdx].bet; // usually bigBlind; less if short-stack
+  // Others owe the full big blind even if the BB player was too short to post
+  // it. With at most one player left to act there's nobody to bet against, so
+  // they only owe what the all-in blinds actually put in.
+  const activeCount = players.filter((p) => p.status === 'active').length;
+  hand.currentBet =
+    activeCount > 1 ? bigBlind : Math.max(...players.map((p) => p.bet));
 
   // All active players owe an action this round.
   for (let i = 0; i < players.length; i++) {
@@ -313,9 +318,12 @@ export function startHand(
     ? dealerIdx
     : nextActiveIdx(hand, bbIdx);
 
-  // If everyone is somehow already all-in from blinds (very short stacks),
-  // skip straight to run-out.
-  maybeAdvanceIfNoAction(hand);
+  // If the blinds put players all-in and nobody left owes a call, skip
+  // straight to run-out. Someone facing an all-in blind still gets to decide.
+  const someoneOwesCall = players.some(
+    (p) => p.status === 'active' && p.bet < hand.currentBet,
+  );
+  if (!someoneOwesCall) maybeAdvanceIfNoAction(hand);
 
   refreshDeadline(hand);
   hands.set(roomId, hand);

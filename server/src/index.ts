@@ -635,17 +635,37 @@ async function startHandForRoom(roomId: string): Promise<StartHandOutcome> {
   // Broadcast for both status flip AND (possibly) session/clock start.
   await broadcastRoomDetail(roomId);
 
-  // Public state → all subscribers (players + spectators).
-  io.to(roomChannel(roomId)).emit('game:started', toPublicState(hand, roomId));
+  // Edge case: short-stacked blinds can put the hand all-in before anyone
+  // acts, so startHand may return a hand that has already run out to showdown.
+  const endedAtDeal = hand.phase === 'ended';
+  const startState = toPublicState(hand, roomId);
 
-  // Edge case: extremely short-stacked blinds can put the hand all-in before
-  // anyone acts, so startHand's internal maybeAdvanceIfNoAction may already
-  // have set this. game:action's broadcastAfterAction handles the normal
-  // mid-hand case; this covers the same reveal firing at hand-start instead.
+  // Public state → all subscribers (players + spectators). For a hand that's
+  // already over, start from an empty preflop board so the street-log events
+  // below can play out the runout.
+  io.to(roomChannel(roomId)).emit(
+    'game:started',
+    endedAtDeal ? { ...startState, phase: 'preflop', community: [] } : startState,
+  );
+
+  // game:action's broadcastAfterAction handles the normal mid-hand case; this
+  // covers the same reveal + streets firing at hand-start instead.
   if (hand.allInRevealPayload) {
     io.to(roomChannel(roomId)).emit('game:allin-reveal', {
       players: hand.allInRevealPayload,
     });
+  }
+  if (endedAtDeal) {
+    for (const entry of hand.history) {
+      if (entry.kind === 'street') {
+        io.to(roomChannel(roomId)).emit('game:street-log', {
+          phase: entry.phase,
+          cards: entry.cards,
+          trailingUserId: entry.trailingUserId,
+        });
+      }
+    }
+    io.to(roomChannel(roomId)).emit('game:state', startState);
   }
 
   // Private hole cards → each seated player's socket(s) only.
@@ -655,6 +675,13 @@ async function startHandForRoom(roomId: string): Promise<StartHandOutcome> {
     if (!rsUser) continue;
     const priv = getPrivateFor(hand, rsUser.userId);
     if (priv) rs.emit('game:hole', priv);
+  }
+
+  // No action will ever arrive for this hand, so settle it here — otherwise
+  // chips never persist and the room stays 'playing' forever.
+  if (endedAtDeal) {
+    await handleHandEnded(roomId, hand);
+    return { ok: true };
   }
 
   // Start the auto-action timer for the first player's turn.

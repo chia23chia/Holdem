@@ -168,9 +168,10 @@ export default function LobbyPage() {
                     variant="secondary"
                     size="sm"
                     onClick={() => router.push(`/room/${r.id}`)}
-                    disabled={r.currentPlayers >= r.maxPlayers}
                   >
-                    加入
+                    {/* Full rooms stay enterable: seated players return to
+                        their seat, everyone else spectates. */}
+                    {r.currentPlayers >= r.maxPlayers ? '進入' : '加入'}
                   </Button>
                 </div>
               </li>

@@ -735,6 +735,12 @@ export default function RoomPage() {
 
   function handleAction(action: PlayerAction) {
     if (!socketRef.current || !roomId) return;
+    // Socket.IO buffers emits while offline and replays them on reconnect —
+    // a stale fold/call could then land on a later turn or hand.
+    if (!socketRef.current.connected) {
+      setError('連線中斷,重新連上後再操作');
+      return;
+    }
     setError(null);
     socketRef.current.emit('game:action', { roomId, action }, (res) => {
       if (!res.ok) setError(res.error);
