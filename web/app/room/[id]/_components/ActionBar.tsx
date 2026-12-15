@@ -1,5 +1,5 @@
 'use client';
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import type { PlayerAction } from '@holdem/shared';
 import { useEscape } from '@/lib/useEscape';
 
@@ -19,122 +19,142 @@ function KbdHint({ k, dark = false }: { k: string; dark?: boolean }) {
   );
 }
 
-// Raise amount is chosen in its own confirm step (preset fraction, All-in,
-// or a typed number) so a misclick can't fire off an all-in immediately —
-// the player always has to review the amount and press 送出.
-function RaiseModal({
+// Inline raise picker. Choosing an amount and sending it stay two separate
+// steps so a misclick can't fire off an all-in immediately.
+function RaisePanel({
   minTotalRaise,
   maxTotal,
   currentBet,
+  toCall,
   pot,
-  myChips,
+  step,
   onCancel,
   onConfirm,
 }: {
   minTotalRaise: number;
   maxTotal: number;
   currentBet: number;
+  toCall: number;
   pot: number;
-  myChips: number;
+  step: number;
   onCancel: () => void;
   onConfirm: (amount: number) => void;
 }) {
-  const [raiseInput, setRaiseInput] = useState(
-    String(Math.min(minTotalRaise, maxTotal)),
-  );
+  // Short stack: the only legal raise left is all-in.
+  const min = Math.min(minTotalRaise, maxTotal);
+  const [raiseInput, setRaiseInput] = useState(String(min));
+  // For a short stack the all-in button lands right where 加註 was; ignore
+  // the second half of a double-click.
+  const openedAtRef = useRef(Date.now());
   useEscape(onCancel);
 
-  function presetFraction(fraction: number) {
-    // "1/3 pot" means raise TO currentBet + pot*fraction.
-    const target = Math.min(
-      maxTotal,
-      Math.max(minTotalRaise, currentBet + Math.floor(pot * fraction)),
-    );
-    setRaiseInput(String(target));
-  }
+  const amount = Math.floor(Number(raiseInput));
+  const valid = Number.isFinite(amount) && amount >= min && amount <= maxTotal;
+  const clamp = (n: number) => Math.min(maxTotal, Math.max(min, n));
 
-  function presetAllIn() {
-    setRaiseInput(String(maxTotal));
-  }
+  // Pot-sized math counts our own call first: raise TO currentBet plus a
+  // fraction of what the pot would be after calling.
+  const presets = [
+    { label: '最小', value: min },
+    ...[
+      { label: '1/2 池', fraction: 0.5 },
+      { label: '2/3 池', fraction: 2 / 3 },
+      { label: '滿池', fraction: 1 },
+    ].map(({ label, fraction }) => ({
+      label,
+      value: clamp(currentBet + Math.floor((pot + toCall) * fraction)),
+    })),
+    { label: 'All-in', value: maxTotal },
+  ];
 
-  function handleSubmit(e: React.FormEvent) {
-    e.preventDefault();
-    const n = Number(raiseInput);
-    if (!Number.isFinite(n)) return;
-    onConfirm(Math.floor(n));
+  function handleSlide(value: number) {
+    // Snap to whole steps, but keep the two ends exact.
+    const snapped = min + Math.round((value - min) / step) * step;
+    setRaiseInput(String(value >= maxTotal ? maxTotal : clamp(snapped)));
   }
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4">
-      <form
-        onSubmit={handleSubmit}
-        role="dialog"
-        aria-modal="true"
-        aria-labelledby="raise-modal-title"
-        className="w-full max-w-sm rounded-lg border border-slate-700 bg-slate-900 p-6"
-      >
-        <h2 id="raise-modal-title" className="mb-3 text-lg font-bold">加註金額</h2>
-        <div className="mb-3 flex flex-wrap gap-2">
-          <button
-            type="button"
-            onClick={() => presetFraction(1 / 3)}
-            className="rounded border border-slate-600 px-3 py-1.5 text-xs hover:bg-slate-800"
-          >
-            1/3 底池
-          </button>
-          <button
-            type="button"
-            onClick={() => presetFraction(0.5)}
-            className="rounded border border-slate-600 px-3 py-1.5 text-xs hover:bg-slate-800"
-          >
-            1/2 底池
-          </button>
-          <button
-            type="button"
-            onClick={() => presetFraction(2 / 3)}
-            className="rounded border border-slate-600 px-3 py-1.5 text-xs hover:bg-slate-800"
-          >
-            2/3 底池
-          </button>
-          <button
-            type="button"
-            onClick={presetAllIn}
-            className="rounded border border-red-700 px-3 py-1.5 text-xs text-red-300 hover:bg-red-950"
-          >
-            All-in
-          </button>
+    <form
+      aria-label="加註金額"
+      data-raise-open
+      onSubmit={(e) => {
+        e.preventDefault();
+        if (Date.now() - openedAtRef.current < 400) return;
+        if (valid) onConfirm(amount);
+      }}
+    >
+      {min < maxTotal && (
+        <div className="mb-2 grid grid-cols-5 gap-1.5">
+          {presets.map((p) => (
+            <button
+              key={p.label}
+              type="button"
+              onClick={() => setRaiseInput(String(p.value))}
+              className={`min-h-[44px] rounded border px-1 text-xs transition-colors duration-150 ${
+                amount === p.value
+                  ? 'border-brass bg-brass/20 text-brass'
+                  : 'border-bone/20 text-bone/80 hover:bg-white/5'
+              }`}
+            >
+              {p.label}
+            </button>
+          ))}
         </div>
-        <input
-          type="number"
-          inputMode="numeric"
-          pattern="[0-9]*"
-          autoFocus
-          className="mb-1 w-full rounded border border-slate-700 bg-slate-950 px-3 py-2 text-lg"
-          value={raiseInput}
-          onChange={(e) => setRaiseInput(e.target.value)}
-          min={minTotalRaise}
-          max={maxTotal}
-        />
-        <div className="mb-4 text-[10px] text-slate-500">
-          最少加到 {minTotalRaise} · 底池 {pot} · 你手上 {myChips}
-        </div>
-        <div className="flex justify-end gap-2 text-sm">
+      )}
+      {!valid && (
+        <p className="mb-2 text-xs text-loss" role="alert">
+          請輸入 {min}～{maxTotal}
+        </p>
+      )}
+      <div className="lg:flex lg:gap-4">
+        {min < maxTotal && (
+          <div className="mb-3 flex items-center gap-3 lg:mb-0 lg:flex-1">
+            <input
+              type="range"
+              aria-label="加註滑桿"
+              className="h-11 min-w-0 flex-1 accent-brass"
+              min={min}
+              max={maxTotal}
+              value={valid ? amount : min}
+              onChange={(e) => handleSlide(Number(e.target.value))}
+            />
+            <input
+              type="number"
+              inputMode="numeric"
+              aria-label="加註金額"
+              className="w-24 rounded border border-bone/20 bg-bg px-2 py-2 text-right font-mono tabular-nums"
+              value={raiseInput}
+              onChange={(e) => setRaiseInput(e.target.value)}
+              min={min}
+              max={maxTotal}
+            />
+          </div>
+        )}
+        <div className="flex gap-2 lg:flex-1">
           <button
             type="button"
             onClick={onCancel}
-            className="rounded border border-slate-700 px-4 py-2 hover:bg-slate-800"
+            className="min-h-[48px] rounded border border-bone/20 px-4 text-base font-semibold text-bone/70 hover:bg-white/5"
           >
-            取消
+            返回
           </button>
           <button
             type="submit"
-            className="rounded bg-amber-600 px-4 py-2 font-semibold text-slate-950 hover:bg-amber-500"
+            autoFocus
+            disabled={!valid}
+            className={`min-h-[48px] flex-1 rounded px-4 text-base font-bold shadow-lg transition-colors duration-150 disabled:opacity-40 ${
+              amount === maxTotal
+                ? 'bg-red-700 text-bone hover:bg-red-600'
+                : 'bg-brass text-rail hover:bg-brass/90'
+            }`}
           >
-            送出
+            {amount === maxTotal
+              ? `All-in ${maxTotal.toLocaleString()}`
+              : `加註到 ${valid ? amount.toLocaleString() : '—'}`}
           </button>
         </div>
-      </form>
-    </div>
+      </div>
+    </form>
   );
 }
 
@@ -146,6 +166,8 @@ export function ActionBar({
   pot,
   myBet,
   myChips,
+  opponentCanAct,
+  bigBlind,
   onAction,
 }: {
   secondsLeft: number | null;
@@ -157,13 +179,20 @@ export function ActionBar({
   pot: number;
   myBet: number;
   myChips: number;
+  // False when every opponent left in the hand is already all-in — a raise
+  // would only be refunded.
+  opponentCanAct: boolean;
+  bigBlind: number;
   onAction: (a: PlayerAction) => void;
 }) {
   const toCall = Math.max(0, currentBet - myBet);
   const canCheck = toCall === 0;
   const minTotalRaise = currentBet + minRaise;
   const maxTotal = myBet + myChips; // = all-in
-  const [showRaiseModal, setShowRaiseModal] = useState(false);
+  // Calling takes the whole stack: there's nothing left to raise with.
+  const callIsAllIn = !canCheck && toCall >= myChips;
+  const canRaise = !callIsAllIn && opponentCanAct;
+  const [raising, setRaising] = useState(false);
 
   // Desktop hotkeys (U-3 D): F = fold, C = check/call, R = open raise.
   // Only active while ActionBar is mounted (which is only when it's your
@@ -174,7 +203,7 @@ export function ActionBar({
       if (e.ctrlKey || e.metaKey || e.altKey) return;
       const el = document.activeElement as HTMLElement | null;
       if (el && ['INPUT', 'TEXTAREA'].includes(el.tagName)) return;
-      if (showRaiseModal) return;
+      if (raising) return;
       const key = e.key.toLowerCase();
       if (key === 'f') {
         e.preventDefault();
@@ -182,17 +211,17 @@ export function ActionBar({
       } else if (key === 'c') {
         e.preventDefault();
         onAction(canCheck ? { type: 'check' } : { type: 'call' });
-      } else if (key === 'r') {
+      } else if (key === 'r' && canRaise) {
         e.preventDefault();
-        setShowRaiseModal(true);
+        setRaising(true);
       }
     };
     window.addEventListener('keydown', h);
     return () => window.removeEventListener('keydown', h);
-  }, [onAction, canCheck, showRaiseModal]);
+  }, [onAction, canCheck, canRaise, raising]);
 
   return (
-    <div className="mt-4 rounded-lg border border-amber-900/30 bg-surface/60 p-3 shadow-sm">
+    <div className="mt-2 rounded-lg border border-brass/40 bg-bg p-3 shadow-sm">
       <div className="mb-2 flex items-center justify-between text-xs">
         <span className={extended ? 'font-bold text-brass' : 'text-brass/90'}>
           {extended ? '⚡ 時間銀行' : '輪到你行動'}
@@ -211,56 +240,61 @@ export function ActionBar({
           </span>
         )}
       </div>
-      {/* U-4: visual weight re-balanced — Fold least prominent (ghost),
-          Call/Check medium (felt green), Raise hero (brass). All three
-          hit the 44pt mobile-thumb minimum via min-h-[48px]. */}
-      <div className="flex flex-wrap gap-2">
-        <button
-          onClick={() => onAction({ type: 'fold' })}
-          className="min-h-[48px] rounded border border-bone/20 bg-transparent px-4 py-2.5 text-base font-semibold text-bone/70 transition-colors duration-150 hover:bg-white/5"
-        >
-          棄牌
-          <KbdHint k="F" />
-        </button>
-        {canCheck ? (
-          <button
-            onClick={() => onAction({ type: 'check' })}
-            className="min-h-[48px] rounded bg-felt px-4 py-2.5 text-base font-semibold text-bone transition-colors duration-150 hover:bg-felt/80"
-          >
-            過牌
-            <KbdHint k="C" />
-          </button>
-        ) : (
-          <button
-            onClick={() => onAction({ type: 'call' })}
-            className="min-h-[48px] rounded bg-felt px-4 py-2.5 text-base font-semibold text-bone transition-colors duration-150 hover:bg-felt/80"
-          >
-            跟注 {toCall}
-            <KbdHint k="C" />
-          </button>
-        )}
-        <button
-          onClick={() => setShowRaiseModal(true)}
-          className="min-h-[48px] rounded bg-brass px-4 py-2.5 text-base font-bold text-rail shadow-lg transition-colors duration-150 hover:bg-brass/90"
-        >
-          加註
-          <KbdHint k="R" dark />
-        </button>
-      </div>
-
-      {showRaiseModal && (
-        <RaiseModal
+      {raising ? (
+        <RaisePanel
           minTotalRaise={minTotalRaise}
           maxTotal={maxTotal}
           currentBet={currentBet}
+          toCall={toCall}
           pot={pot}
-          myChips={myChips}
-          onCancel={() => setShowRaiseModal(false)}
+          step={Math.max(1, Math.floor(bigBlind / 2))}
+          onCancel={() => setRaising(false)}
           onConfirm={(amount) => {
-            setShowRaiseModal(false);
-            onAction({ type: 'raise', amount });
+            setRaising(false);
+            onAction(
+              amount === maxTotal
+                ? { type: 'all-in' }
+                : { type: 'raise', amount },
+            );
           }}
         />
+      ) : (
+        /* U-4: visual weight re-balanced — Fold least prominent (ghost),
+           Call/Check medium (felt green), Raise hero (brass). All three
+           hit the 44pt mobile-thumb minimum via min-h-[48px]. */
+        <div className="flex gap-2">
+          <button
+            onClick={() => onAction({ type: 'fold' })}
+            className="min-h-[48px] flex-1 rounded border border-bone/20 bg-transparent px-2 py-2.5 text-base font-semibold text-bone/70 transition-colors duration-150 hover:bg-white/5"
+          >
+            棄牌
+            <KbdHint k="F" />
+          </button>
+          <button
+            onClick={() => onAction({ type: canCheck ? 'check' : 'call' })}
+            className={`min-h-[48px] rounded px-2 py-2.5 text-base font-semibold text-bone transition-colors duration-150 ${
+              callIsAllIn
+                ? 'flex-[2] bg-red-700 hover:bg-red-600'
+                : 'flex-1 bg-felt hover:bg-felt/80'
+            }`}
+          >
+            {canCheck
+              ? '過牌'
+              : callIsAllIn
+                ? `All-in 跟注 ${myChips.toLocaleString()}`
+                : `跟注 ${toCall.toLocaleString()}`}
+            <KbdHint k="C" />
+          </button>
+          {canRaise && (
+            <button
+              onClick={() => setRaising(true)}
+              className="min-h-[48px] flex-1 rounded bg-brass px-2 py-2.5 text-base font-bold text-rail shadow-lg transition-colors duration-150 hover:bg-brass/90"
+            >
+              加註
+              <KbdHint k="R" dark />
+            </button>
+          )}
+        </div>
       )}
     </div>
   );

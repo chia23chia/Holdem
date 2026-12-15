@@ -68,6 +68,8 @@ export default function RoomPage() {
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [input, setInput] = useState('');
   const [connected, setConnected] = useState(false);
+  // userIds with a live connection to this room; null until the server says.
+  const [onlineIds, setOnlineIds] = useState<Set<string> | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [showCloseConfirm, setShowCloseConfirm] = useState(false);
   const [closing, setClosing] = useState(false);
@@ -293,6 +295,9 @@ export default function RoomPage() {
         });
         s.on('disconnect', () => setConnected(false));
         s.on('room:detail', (detail) => whenBoardSettled(() => setRoom(detail)));
+        s.on('room:presence', ({ onlineUserIds }) =>
+          setOnlineIds(new Set(onlineUserIds)),
+        );
         s.on('room:error', ({ message }) => setError(message));
         s.on('room:closed', ({ settlement: s2 }) => {
           whenBoardSettled(() => {
@@ -801,7 +806,7 @@ export default function RoomPage() {
 
   return (
     <FourColorContext.Provider value={fourColor}>
-    <main className="mx-auto flex min-h-screen max-w-5xl flex-col gap-4 p-4 sm:gap-6 sm:p-6">
+    <main className="group mx-auto flex min-h-screen max-w-5xl flex-col gap-2 p-4 sm:gap-3 sm:p-6">
       <header className="flex items-start justify-between gap-2">
         <div className="min-w-0 flex-1">
           <h1 className="truncate text-xl font-bold sm:text-2xl">
@@ -1013,7 +1018,7 @@ export default function RoomPage() {
 
       <ErrorBoundary>
       <div className="grid gap-4 sm:gap-6 sm:grid-cols-[2fr_1fr]">
-        <section className="rounded-lg border border-amber-900/30 bg-surface/60 p-3 shadow-sm sm:p-4">
+        <section className="rounded-lg border border-amber-900/30 bg-surface/60 p-3 pb-0 shadow-sm sm:p-4 sm:pb-0">
           <div className="mb-2 flex items-center justify-between sm:mb-3">
             <h2 className="text-base font-semibold sm:text-lg">牌桌</h2>
             {gameState && (
@@ -1037,8 +1042,9 @@ export default function RoomPage() {
 
           {room && (
             <div
-              className="relative mx-auto w-full"
-              style={{ maxWidth: 500, aspectRatio: '3 / 2' }}
+              // Portrait below lg: a landscape ring is too short for 9-10
+              // seat cards on a phone and they end up covering each other.
+              className="relative mx-auto aspect-[4/5] w-full max-w-[440px] lg:aspect-[7/5] lg:max-w-none"
             >
               {/* Poker felt (U-2 C1): radial green gradient + warm-wood rail
                   + inset shadows to feel like a real table rather than a
@@ -1154,6 +1160,9 @@ export default function RoomPage() {
                         bet={handPlayer?.bet}
                         status={handPlayer?.status}
                         eliminated={occupant.finishRank != null}
+                        offline={
+                          !!onlineIds && !onlineIds.has(occupant.userId)
+                        }
                         positionLabel={positionLabel}
                         isMe={occupant.userId === myUserId}
                         isActive={isActive}
@@ -1200,8 +1209,11 @@ export default function RoomPage() {
 
           {gameState && <SidePotsPanel players={gameState.players} />}
 
+          {/* Your cards plus whatever needs attention now (result / actions).
+              Sticky so it never falls below the fold on a short screen. */}
+          <div className="sticky bottom-0 z-[35] -mx-3 rounded-b-lg bg-surface px-3 pb-3 sm:-mx-4 sm:px-4">
           {gameState && holeCards && (
-            <div className="mt-3 flex items-center justify-center gap-2 sm:mt-4 sm:gap-3">
+            <div className="mt-3 flex items-center gap-2 pt-2 sm:justify-center sm:gap-3">
               <span className="text-xs text-slate-400">你的手牌</span>
               <CardView card={holeCards[0]} />
               <CardView card={holeCards[1]} />
@@ -1225,7 +1237,7 @@ export default function RoomPage() {
                 {currentEndResult.reason === 'showdown' ? '攤牌' : '對手棄牌'}
               </div>
               {currentEndResult.winners.map((w) => (
-                <div key={w.userId} className="flex justify-between">
+                <div key={w.userId} className="flex items-baseline gap-3 sm:justify-between">
                   <span className="font-semibold text-emerald-300">
                     {w.name} 贏得 {w.amount}
                   </span>
@@ -1273,9 +1285,14 @@ export default function RoomPage() {
               pot={gameState.pot}
               myBet={myHandPlayer.bet}
               myChips={myHandPlayer.chips}
+              opponentCanAct={gameState.players.some(
+                (p) => p.userId !== myUserId && p.status === 'active',
+              )}
+              bigBlind={liveBlinds?.bigBlind ?? gameState.minRaise}
               onAction={handleAction}
             />
           )}
+          </div>
         </section>
 
         {/* Desktop side panel — hidden on mobile */}
@@ -1362,14 +1379,20 @@ export default function RoomPage() {
         Math.ceil((gameState.deadline - now) / 1000) <= 5 && (
           <button
             onClick={handleTimeBank}
-            className="fixed bottom-24 left-1/2 z-30 -translate-x-1/2 animate-pulse rounded-full border-2 border-brass bg-rail px-6 py-3 text-base font-bold text-brass shadow-xl transition-colors duration-150 hover:bg-rail/80 sm:bottom-20"
+            className="fixed bottom-56 left-1/2 z-40 -translate-x-1/2 animate-pulse rounded-full border-2 border-brass bg-rail px-6 py-3 text-base font-bold text-brass shadow-xl transition-colors duration-150 hover:bg-rail/80 sm:bottom-20"
           >
             ⚡ 延時({Math.min(30, Math.ceil(myHandPlayer.timeBankMs / 1000))}s)
           </button>
         )}
 
       {/* Sticker FAB — always visible; on mobile sits next to the chat FAB */}
-      <div className="fixed bottom-4 right-4 z-30 flex flex-col items-end gap-2">
+      {/* On mobile it sits beside your cards while buttons or the result
+          are showing so it never covers them, and hides while picking a raise. */}
+      <div
+        className={`fixed right-4 z-[36] flex flex-col items-end gap-2 max-sm:group-has-[[data-raise-open]]:hidden sm:bottom-4 ${
+          itsMyTurn || currentEndResult ? 'bottom-32' : 'bottom-4'
+        }`}
+      >
         {showStickerPicker && (
           <div className="grid grid-cols-4 gap-1 rounded-lg border border-slate-700 bg-slate-900 p-2 shadow-lg">
             {STICKER_EMOJIS.map((e) => (

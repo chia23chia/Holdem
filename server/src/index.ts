@@ -91,6 +91,17 @@ async function broadcastLobbyList() {
   io.to(LOBBY_ROOM).emit('lobby:rooms', rooms);
 }
 
+async function broadcastPresence(roomId: string) {
+  const sockets = await io.in(roomChannel(roomId)).fetchSockets();
+  const ids = sockets.flatMap((rs) => {
+    const u = rs.data.user as { userId: string } | undefined;
+    return u ? [u.userId] : [];
+  });
+  io.to(roomChannel(roomId)).emit('room:presence', {
+    onlineUserIds: [...new Set(ids)],
+  });
+}
+
 async function broadcastRoomDetail(roomId: string) {
   const detail = await getRoomDetail(roomId);
   if (detail) {
@@ -844,9 +855,11 @@ io.on('connection', (socket) => {
   socket.on('room:subscribe', async ({ roomId }) => {
     if (subscribedRoomId && subscribedRoomId !== roomId) {
       await socket.leave(roomChannel(subscribedRoomId));
+      await broadcastPresence(subscribedRoomId);
     }
     await socket.join(roomChannel(roomId));
     subscribedRoomId = roomId;
+    await broadcastPresence(roomId);
     const detail = await getRoomDetail(roomId);
     if (detail) socket.emit('room:detail', detail);
     else socket.emit('room:error', { message: '房間不存在' });
@@ -878,6 +891,7 @@ io.on('connection', (socket) => {
     if (subscribedRoomId === roomId) {
       await socket.leave(roomChannel(roomId));
       subscribedRoomId = null;
+      await broadcastPresence(roomId);
     }
   });
 
@@ -1121,6 +1135,7 @@ io.on('connection', (socket) => {
     // are preserved until the session settles. If it's the player's turn mid-
     // hand, `runAutoAction` (deadline timer) will auto-fold/check on their
     // behalf. Socket.IO auto-removes the socket from all its channels.
+    if (subscribedRoomId) await broadcastPresence(subscribedRoomId);
   });
 });
 

@@ -15,6 +15,7 @@ export const SeatCard = memo(function SeatCard({
   bet,
   status,
   eliminated,
+  offline,
   positionLabel,
   isMe,
   isActive,
@@ -33,6 +34,7 @@ export const SeatCard = memo(function SeatCard({
   bet?: number;
   status?: 'active' | 'folded' | 'all-in';
   eliminated?: boolean;
+  offline?: boolean;
   positionLabel: string | null;
   isMe: boolean;
   isActive: boolean;
@@ -96,7 +98,14 @@ export const SeatCard = memo(function SeatCard({
           bet {bet}
         </div>
       )}
-      {lastActionType === 'check' && (
+      {offline && !eliminated && (
+        <div className="text-[9px] font-bold text-orange-400 sm:text-[10px]">
+          ● 離線
+        </div>
+      )}
+      {/* Revealed cards make the card tall; drop status lines they imply so
+          it doesn't cover the neighbour's name. */}
+      {lastActionType === 'check' && !reveal && (
         <div className="text-[9px] font-bold text-slate-400 sm:text-[10px]">
           過牌
         </div>
@@ -109,7 +118,7 @@ export const SeatCard = memo(function SeatCard({
       {isFolded && (
         <div className="text-[9px] text-slate-500 sm:text-[10px]">FOLD</div>
       )}
-      {isAllIn && (
+      {isAllIn && !reveal && (
         <div className="text-[9px] font-bold text-red-400 sm:text-[10px]">
           ALL-IN
         </div>
@@ -130,7 +139,7 @@ export const SeatCard = memo(function SeatCard({
           {chineseHandRank(revealHandRank)}
         </div>
       )}
-      {typeof timeBankMs === 'number' && !eliminated && !isFolded && (
+      {typeof timeBankMs === 'number' && !eliminated && !isFolded && !reveal && (
         <div
           className={`text-[9px] sm:text-[10px] ${
             timeBankMs === 0 ? 'text-slate-600' : 'text-slate-500'

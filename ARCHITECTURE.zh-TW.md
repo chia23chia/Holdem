@@ -300,6 +300,7 @@ Server(server/src/auth.ts authMiddleware):
 | `game:action-log` | `ActionLogEntry` | `room:<id>` channel | 每次玩家 action 後推一筆(seat、name、phase、actionType、amount);client 累積成本手動作紀錄,`game:started` 時清空 |
 | `game:street-log` | `{phase, cards, trailingUserId?}` | `room:<id>` channel | 每次公共牌翻牌就推一筆,一次動作可能連續推好幾筆(all-in 跑池時一次翻完 flop+turn+river);client 直接 append 到本手歷史 + 播 `street` 音效,不靠 `gameState.phase` 推測(見 §11.25)。`trailingUserId` 只在 all-in 跑池時才會有值,用於 §11.26 的逐街動畫 + 河牌落後者高亮 |
 | `game:allin-reveal` | `{players: Array<{userId,name,holeCards}>}` | `room:<id>` channel | All-in 跑池開始時觸發一次,提前公開所有還在手牌裡的人的手牌(已無法再行動,不算洩密)。見 §11.26 |
+| `room:presence` | `{onlineUserIds}` | `room:<id>` channel | 有人進房、離開頁面或斷線時廣播目前在線名單;client 據此在座位標「離線」(§11.33) |
 | `game:ended` | `{roomId, result?, nextHandInMs?}` | `room:<id>` channel | 手牌自然結束時帶 `result`(winners + hole reveal + handRank);manual `game:end` 不帶 result 直接清狀態。`nextHandInMs` = 伺服器多久後自動發下一手,沒排程就不帶(§11.32) |
 | `sticker:show` | `StickerEvent` | `room:<id>` channel | 有人送 emoji reaction;client 疊到全螢幕飛過的貼圖層(見 §11.22) |
 
@@ -788,6 +789,15 @@ FOLD / ALL-IN 本來就有靠 `status` 算出來的持久標籤(不受這輪動�
 - 第一手仍須由房主手動開始。
 
 **all-in 結果延後**:伺服器一次送完所有街與結果。client 用 `whenBoardSettled` 把會洩漏結果的更新(`ended` 狀態、牌型、`game:ended`、`room:detail`、`room:closed`)排到公共牌翻完後才套用。翻牌期間畫面用伺服器先送的 `toRunoutState`:底池與籌碼都是派彩前的數字,沒有人輪到行動。
+
+### 11.33 牌桌操作與版面(2026-12-15 起)
+
+- **手牌 + 按鈕 + 結算固定在底部**:三者包在同一個 `sticky bottom-0` 容器,桌子比螢幕高時也看得到。手機上聊天／表情按鈕這時移到手牌旁邊,選加註金額時隱藏。
+- **環狀桌比例**:`lg` 以下直式 4:5,以上橫式 7:5。橫式在手機上太矮,9 人座位會互相蓋住。
+- **加註**:在 ActionBar 內展開(快捷金額、滑桿、輸入框),選金額和送出仍是兩步。底池比例先算入自己的跟注:`currentBet + (pot + toCall) × 比例`。選到全部籌碼時送 `all-in` 而不是 `raise`。
+- **籌碼不足以跟注**:顯示「All-in 跟注 N」並隱藏加註;對手全都 all-in 時也隱藏加註。
+- **離線標示**:`broadcastPresence` 從 room channel 的 socket 算出在線名單,不另存狀態。回到大廳也算離線。網路直接中斷時要等 Socket.IO 心跳逾時才會標示。
+- **邊池面板**:`computeSidePots` 只以 all-in 金額分層,盲注或還沒跟齊的下注不算邊池。server 派彩仍用 `buildSidePots`。
 
 ---
 

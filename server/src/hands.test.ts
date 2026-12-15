@@ -148,9 +148,8 @@ describe('blindsForLevel', () => {
 });
 
 // computeSidePots is the client-facing version used by SidePotsPanel.
-// Mirrors the server's buildSidePots math but returns names + userIds so
-// the UI can label "可爭 Alice、Bob". These tests focus on the shape; the
-// algorithm itself is covered by the buildSidePots cases above.
+// Unlike buildSidePots it runs mid-round, so it must not mistake bets that
+// simply haven't been matched yet for side pots.
 describe('computeSidePots (shared)', () => {
   it('returns no layers when no one contributed', () => {
     expect(
@@ -194,6 +193,27 @@ describe('computeSidePots (shared)', () => {
     expect(layers[1].amount).toBe(200);
     expect(layers[1].eligibleNames.sort()).toEqual(['Deep', 'Other']);
     expect(layers[1].eligibleNames).not.toContain('Short');
+  });
+
+  it('unmatched blinds and folded bets are one pot, not side pots', () => {
+    const layers = computeSidePots([
+      { userId: 'sb', name: 'SB', totalBet: 5, status: 'folded' },
+      { userId: 'bb', name: 'BB', totalBet: 10, status: 'active' },
+      { userId: 'utg', name: 'UTG', totalBet: 30, status: 'active' },
+      { userId: 'btn', name: 'BTN', totalBet: 0, status: 'active' },
+    ]);
+    expect(layers).toHaveLength(1);
+    expect(layers[0].amount).toBe(45);
+  });
+
+  it('a player yet to call can still win the side pot', () => {
+    const layers = computeSidePots([
+      { userId: 'short', name: 'Short', totalBet: 50, status: 'all-in' },
+      { userId: 'deep', name: 'Deep', totalBet: 150, status: 'active' },
+      { userId: 'next', name: 'Next', totalBet: 10, status: 'active' },
+    ]);
+    expect(layers.map((l) => l.amount)).toEqual([110, 100]);
+    expect(layers[1].eligibleNames).toEqual(['Deep', 'Next']);
   });
 });
 

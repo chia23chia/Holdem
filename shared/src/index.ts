@@ -186,8 +186,10 @@ export type GameActionResult =
   | { ok: true }
   | { ok: false; error: string };
 
-// Side-pot layer breakdown — a layered view of the pot that mirrors the
-// server-side buildSidePots in hands.ts. Pure function so the client can
+// Side-pot layer breakdown for display. Unlike the server's buildSidePots
+// (which only runs once betting is over), this is called mid-round, so it
+// splits only at all-in stacks: unequal bets alone (e.g. the blinds) are not
+// a side pot. Pure function so the client can
 // compute it from HandPlayerPublic for the UI without a round-trip. Used by
 // SidePotsPanel on the client (R-1b in docs/AUDIT_2026-10-20.md).
 export interface PotLayerPublic {
@@ -204,17 +206,28 @@ export function computeSidePots(
     status: 'active' | 'folded' | 'all-in';
   }>,
 ): PotLayerPublic[] {
-  const contributors = players.filter((p) => p.totalBet > 0);
-  const levels = [...new Set(contributors.map((p) => p.totalBet))].sort(
-    (a, b) => a - b,
-  );
+  const maxBet = Math.max(0, ...players.map((p) => p.totalBet));
+  const levels = [
+    ...new Set([
+      ...players.filter((p) => p.status === 'all-in').map((p) => p.totalBet),
+      maxBet,
+    ]),
+  ].sort((a, b) => a - b);
   const layers: PotLayerPublic[] = [];
   let prevLevel = 0;
   for (const level of levels) {
-    const atOrAbove = contributors.filter((p) => p.totalBet >= level);
-    const amount = (level - prevLevel) * atOrAbove.length;
+    const floor = prevLevel;
+    const amount = players.reduce(
+      (sum, p) => sum + Math.max(0, Math.min(p.totalBet, level) - floor),
+      0,
+    );
     if (amount > 0) {
-      const eligible = atOrAbove.filter((p) => p.status !== 'folded');
+      // Active players may still call into this layer.
+      const eligible = players.filter(
+        (p) =>
+          p.status === 'active' ||
+          (p.status === 'all-in' && p.totalBet >= level),
+      );
       layers.push({
         amount,
         eligibleUserIds: eligible.map((p) => p.userId),
@@ -409,6 +422,8 @@ export interface ServerToClientEvents {
 
   // Room-scoped
   'room:detail': (room: RoomDetail) => void;
+  // Who currently has a live connection to the room (seated or watching).
+  'room:presence': (data: { onlineUserIds: string[] }) => void;
   'room:error': (data: { message: string }) => void;
   'room:closed': (data: { roomId: string; settlement?: SettlementSummary }) => void;
   'chat:message': (msg: ChatMessage) => void;
