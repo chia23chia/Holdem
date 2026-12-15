@@ -35,7 +35,8 @@ const initial: PokerState = {
 export type PokerAction =
   | { type: 'started'; state: HandStatePublic }
   | { type: 'state'; state: HandStatePublic }
-  | { type: 'hole'; holeCards: [Card, Card]; handRank: string | null }
+  // handRank omitted = keep the current one (cards known, rank still hidden).
+  | { type: 'hole'; holeCards: [Card, Card]; handRank?: string | null }
   | { type: 'display-community'; community: Card[] }
   | { type: 'ended-manual' }
   | { type: 'reset' };
@@ -55,7 +56,11 @@ function pokerReducer(s: PokerState, a: PokerAction): PokerState {
     case 'state':
       return { ...s, gameState: a.state };
     case 'hole':
-      return { ...s, holeCards: a.holeCards, handRank: a.handRank };
+      return {
+        ...s,
+        holeCards: a.holeCards,
+        handRank: a.handRank === undefined ? s.handRank : a.handRank,
+      };
     case 'display-community':
       return { ...s, displayedCommunity: a.community };
     case 'ended-manual':

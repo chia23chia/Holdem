@@ -838,6 +838,26 @@ export function toPublicState(hand: HandState, roomId: string): HandStatePublic 
   };
 }
 
+// What the table looks like while an already-decided all-in runout is still
+// being flipped on screen: bets are in, nobody is to act, and neither the
+// winner's payout nor the final board is visible yet.
+export function toRunoutState(hand: HandState, roomId: string): HandStatePublic {
+  return {
+    ...toPublicState(hand, roomId),
+    phase: 'showdown',
+    community: [],
+    pot: hand.players.reduce((sum, p) => sum + p.totalBet, 0),
+    currentPlayerSeat: null,
+    deadline: null,
+    currentTurnExtended: false,
+    players: hand.players.map((p) => ({
+      ...toPublicPlayer(p, getTimeBank(roomId, p.userId)),
+      chips: p.startingChips - p.totalBet,
+      bet: 0,
+    })),
+  };
+}
+
 export function getPrivateFor(
   hand: HandState,
   userId: string,

@@ -24,6 +24,7 @@ import {
   effectiveBlinds,
   nextBlindLevelAt,
   STICKER_EMOJIS,
+  STREET_REVEAL_MS,
 } from '@holdem/shared';
 import { connectSocket, type TypedSocket } from '@/lib/socket';
 import { isMuted, playCue, setMuted, type SoundCue } from '@/lib/sound';
@@ -115,6 +116,9 @@ export default function RoomPage() {
   const [unreadCount, setUnreadCount] = useState(0);
   const [settlement, setSettlement] = useState<SettlementSummary | null>(null);
   const [now, setNow] = useState(() => Date.now());
+  // When the server deals the next hand (local epoch ms). null = none
+  // scheduled, e.g. the table is waiting for a rebuy.
+  const [nextHandAt, setNextHandAt] = useState<number | null>(null);
   const [autoNextIn, setAutoNextIn] = useState<number | null>(null);
   // Sticker overlay: server-broadcast reactions each auto-remove after ~3.5s
   // (animation is 3s + a tiny buffer to let the fade-out finish).
@@ -206,10 +210,6 @@ export default function RoomPage() {
   // Read latest chatOpen inside socket listener without re-registering it.
   const chatOpenRef = useRef(chatOpen);
   chatOpenRef.current = chatOpen;
-  // Read latest settlement inside the auto-next-hand timer without
-  // re-registering it — see the tournament-finish race note below.
-  const settlementRef = useRef(settlement);
-  settlementRef.current = settlement;
   // Debounces the myturn sound to only fire on the false→true transition, so
   // re-renders while it's still my turn don't spam-play the ding.
   const prevMyTurnRef = useRef(false);
@@ -228,16 +228,33 @@ export default function RoomPage() {
   const streetPlayingRef = useRef(false);
   const streetTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const revealTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  // Updates held back until the board finishes flipping (see whenBoardSettled).
+  const deferredRef = useRef<Array<() => void>>([]);
 
-  // Pops one queued street, waits ~700ms so the previous reveal is actually
+  // The server sends an all-in runout's streets AND its outcome in one burst.
+  // Anything that gives the outcome away (winner, hand ranks, final stacks,
+  // settlement) goes through here so it lands after the last card is shown.
+  function whenBoardSettled(fn: () => void) {
+    if (streetPlayingRef.current) deferredRef.current.push(fn);
+    else fn();
+  }
+
+  function flushDeferred() {
+    streetPlayingRef.current = false;
+    const pending = deferredRef.current;
+    deferredRef.current = [];
+    for (const fn of pending) fn();
+  }
+
+  // Pops one queued street, waits STREET_REVEAL_MS so the previous reveal is actually
   // seen, then reveals it on the felt (+ sound, + river highlight). Keeps
-  // going until the queue drains. 700ms is well under normal human action
+  // going until the queue drains. That is well under normal human action
   // pacing, so non-all-in hands don't feel artificially slowed down.
   function playNextQueuedStreet() {
     streetTimeoutRef.current = setTimeout(() => {
       const next = streetQueueRef.current.shift();
       if (!next) {
-        streetPlayingRef.current = false;
+        flushDeferred();
         return;
       }
       // next.cards is the full cumulative board as of this street (server
@@ -254,7 +271,7 @@ export default function RoomPage() {
         }, 1800);
       }
       playNextQueuedStreet();
-    }, 700);
+    }, STREET_REVEAL_MS);
   }
 
   useEffect(() => {
@@ -275,15 +292,17 @@ export default function RoomPage() {
           s.emit('room:subscribe', { roomId });
         });
         s.on('disconnect', () => setConnected(false));
-        s.on('room:detail', (detail) => setRoom(detail));
+        s.on('room:detail', (detail) => whenBoardSettled(() => setRoom(detail)));
         s.on('room:error', ({ message }) => setError(message));
         s.on('room:closed', ({ settlement: s2 }) => {
-          if (s2) {
-            // Show settlement modal; user dismisses to lobby.
-            setSettlement(s2);
-          } else {
-            router.replace('/lobby');
-          }
+          whenBoardSettled(() => {
+            if (s2) {
+              // Show settlement modal; user dismisses to lobby.
+              setSettlement(s2);
+            } else {
+              router.replace('/lobby');
+            }
+          });
         });
         s.on('chat:message', (msg) => {
           // Always keep the message in the chat log — a later unblock
@@ -309,6 +328,11 @@ export default function RoomPage() {
           }, 3500);
         });
         s.on('game:started', (state) => {
+          // A throttled background tab can still be mid-animation here — apply
+          // the previous hand's outcome before moving on.
+          if (streetTimeoutRef.current) clearTimeout(streetTimeoutRef.current);
+          flushDeferred();
+          setNextHandAt(null);
           setError(null); // clear any stale "等待補值" banner now that a hand began
           dispatchPoker({ type: 'started', state });
           setSelectedIdx(null); // Snap back to newest on each new hand
@@ -318,10 +342,8 @@ export default function RoomPage() {
           // game:street-log events for streets already dealt were sent to
           // OTHER clients before this socket ever connected, so there's
           // nothing to replay and showing the real current board is correct.
-          if (streetTimeoutRef.current) clearTimeout(streetTimeoutRef.current);
           if (revealTimeoutRef.current) clearTimeout(revealTimeoutRef.current);
           streetQueueRef.current = [];
-          streetPlayingRef.current = false;
           setAllInReveal(new Map());
           setRevealingSeatUserId(null);
           setLastActionBySeat({});
@@ -341,9 +363,19 @@ export default function RoomPage() {
           });
           playCue('deal');
         });
-        s.on('game:state', (state) => dispatchPoker({ type: 'state', state }));
+        s.on('game:state', (state) => {
+          // Only the final state spoils a runout; live turns must not wait.
+          if (state.phase === 'ended') {
+            whenBoardSettled(() => dispatchPoker({ type: 'state', state }));
+          } else {
+            dispatchPoker({ type: 'state', state });
+          }
+        });
         s.on('game:hole', ({ holeCards: cards, handRank: hr }) => {
-          dispatchPoker({ type: 'hole', holeCards: cards, handRank: hr });
+          dispatchPoker({ type: 'hole', holeCards: cards });
+          whenBoardSettled(() =>
+            dispatchPoker({ type: 'hole', holeCards: cards, handRank: hr }),
+          );
         });
         s.on('game:action-log', (entry) => {
           setHands((prev) => {
@@ -388,7 +420,7 @@ export default function RoomPage() {
         // fast-forward through flop+turn+river in a single broadcast, so
         // watching phase transitions alone would miss every street except
         // whichever one happened to be "current" in the final update.
-        // The felt display (displayedCommunity) is staggered ~700ms/street
+        // The felt display (displayedCommunity) is staggered per street
         // via the queue below for runout drama; the history record itself
         // still updates immediately since there's no reason to delay it.
         s.on('game:street-log', ({ phase, cards, trailingUserId }) => {
@@ -413,20 +445,26 @@ export default function RoomPage() {
             playNextQueuedStreet();
           }
         });
-        s.on('game:ended', ({ result }) => {
+        s.on('game:ended', ({ result, nextHandInMs }) => {
+          const nextAt =
+            nextHandInMs === undefined ? null : Date.now() + nextHandInMs;
           if (result) {
             // Natural end (or voluntary show re-fire) → update last hand's endResult.
-            setHands((prev) => {
-              if (prev.length === 0) return prev;
-              const copy = [...prev];
-              copy[copy.length - 1] = {
-                ...copy[copy.length - 1],
-                endResult: result,
-              };
-              return copy;
+            whenBoardSettled(() => {
+              setHands((prev) => {
+                if (prev.length === 0) return prev;
+                const copy = [...prev];
+                copy[copy.length - 1] = {
+                  ...copy[copy.length - 1],
+                  endResult: result,
+                };
+                return copy;
+              });
+              setNextHandAt(nextAt);
+              playCue('win');
             });
-            playCue('win');
           } else {
+            setNextHandAt(null);
             // Manual owner debug end → clear active game display AND drop the
             // last hand record if it never finished (no natural endResult).
             dispatchPoker({ type: 'ended-manual' });
@@ -451,6 +489,9 @@ export default function RoomPage() {
       socketRef.current = null;
       if (streetTimeoutRef.current) clearTimeout(streetTimeoutRef.current);
       if (revealTimeoutRef.current) clearTimeout(revealTimeoutRef.current);
+      streetQueueRef.current = [];
+      streetPlayingRef.current = false;
+      deferredRef.current = [];
     };
   }, [status, roomId, router]);
 
@@ -588,45 +629,23 @@ export default function RoomPage() {
     }
   }, [room?.sessionEndsAt, now]);
 
-  // After a hand ends, run an AUTO_MS countdown visible to everyone. Only the
-  // owner's client actually emits `game:start` on reaching 0; server pulls the
-  // action timeout from the Room record (fixed at room-create for the whole session).
-  // Key the effect on the ENDED hand's number so a subsequent voluntary
-  // `game:show-cards` re-emission (which updates endResult contents but keeps
-  // handNumber) does NOT reset the timer.
-  const roomOwnerId = room?.ownerId;
-  const currentUserId = session?.user?.id;
-  const endedHandNumber = currentEndResult
-    ? (currentHand?.handNumber ?? null)
-    : null;
+  // Display-only countdown: the server deals the next hand by itself. If it
+  // is clearly overdue (too few funded players, or we're offline), give up so
+  // the owner gets the manual start button back.
   useEffect(() => {
-    if (!endedHandNumber) return;
-    const iAmOwner =
-      !!roomOwnerId && !!currentUserId && roomOwnerId === currentUserId;
-    const startTs = Date.now();
-    const AUTO_MS = 4_000;
-    setAutoNextIn(Math.ceil(AUTO_MS / 1000));
-    const tick = setInterval(() => {
-      const remMs = Math.max(0, AUTO_MS - (Date.now() - startTs));
-      setAutoNextIn(Math.ceil(remMs / 1000));
-      if (remMs <= 0) {
-        clearInterval(tick);
-        // If a tournament just finished on this exact hand, the room is
-        // already closed and `settlement` is already showing — don't also
-        // fire game:start into the void (it would just broadcast a
-        // confusing "房間已關閉" error right as everyone sees the champion).
-        if (iAmOwner && !settlementRef.current) {
-          socketRef.current?.emit('game:start', { roomId }, (res) => {
-            if (!res.ok) setError(res.error);
-          });
-        }
-      }
-    }, 250);
+    if (nextHandAt === null) return;
+    const update = () => {
+      const remMs = nextHandAt - Date.now();
+      setAutoNextIn(Math.ceil(Math.max(0, remMs) / 1000));
+      if (remMs < -2_000) setNextHandAt(null);
+    };
+    update();
+    const tick = setInterval(update, 250);
     return () => {
       clearInterval(tick);
       setAutoNextIn(null);
     };
-  }, [endedHandNumber, roomOwnerId, currentUserId, roomId]);
+  }, [nextHandAt]);
 
   function sendMessage(e: React.FormEvent) {
     e.preventDefault();
@@ -769,8 +788,16 @@ export default function RoomPage() {
     });
   }
 
+  // Between hands the server auto-deals; the owner only needs the button for
+  // the first hand, or when the table stalled with nothing scheduled.
+  const stalled =
+    gameState?.phase === 'ended' && !!currentEndResult && nextHandAt === null;
   const canStartGame =
-    isOwner && !gameState && !!room && room.currentPlayers >= 2;
+    isOwner &&
+    (!gameState || stalled) &&
+    !!room &&
+    !settlement &&
+    room.currentPlayers >= 2;
 
   return (
     <FourColorContext.Provider value={fourColor}>

@@ -394,6 +394,10 @@ export interface StickerEvent {
 // ============================================================
 // Socket.IO event contracts
 // ============================================================
+// Pace at which the client flips each street during an all-in runout. Shared
+// because the server waits out the same animation before the next hand.
+export const STREET_REVEAL_MS = 700;
+
 export interface ServerToClientEvents {
   'connection:ok': (data: { userId: string; name: string }) => void;
   'connection:error': (data: { message: string }) => void;
@@ -434,7 +438,13 @@ export interface ServerToClientEvents {
   'game:allin-reveal': (data: {
     players: Array<{ userId: string; name: string; holeCards: [Card, Card] }>;
   }) => void;
-  'game:ended': (data: { roomId: string; result?: HandEndResult }) => void;
+  // nextHandInMs: time until the server deals the next hand. Absent when no
+  // next hand is scheduled (relative, so client clock skew doesn't matter).
+  'game:ended': (data: {
+    roomId: string;
+    result?: HandEndResult;
+    nextHandInMs?: number;
+  }) => void;
 }
 
 export interface ClientToServerEvents {

@@ -7,7 +7,7 @@ import type {
   StickerEmoji,
   StickerEvent,
 } from '@holdem/shared';
-import { effectiveBlinds, STICKER_EMOJIS } from '@holdem/shared';
+import { effectiveBlinds, STICKER_EMOJIS, STREET_REVEAL_MS } from '@holdem/shared';
 import { authMiddleware, getUser } from './auth.js';
 import {
   buildOwnerCloseSettlement,
@@ -49,6 +49,7 @@ import {
   hasActiveHand,
   startHand,
   toPublicState,
+  toRunoutState,
   type AppliedActionLog,
   type HandState,
 } from './hands.js';
@@ -168,6 +169,13 @@ interface RoomRuntimeState {
   // in the current hand — flushed at hand-end so the standup doesn't yank
   // a live player mid-hand.
   pendingForcedStandup: Set<string>;
+  // Countdown to the next hand; nextHandAt is its epoch-ms due time. Both
+  // null when nothing is scheduled.
+  nextHandTimer: ReturnType<typeof setTimeout> | null;
+  nextHandAt: number | null;
+  // True while handleHandEnded is persisting — chips in the DB are stale, so
+  // no new hand may be dealt from them.
+  settling: boolean;
 }
 
 const runtime = new Map<string, RoomRuntimeState>();
@@ -181,6 +189,9 @@ function getRuntime(roomId: string): RoomRuntimeState {
       pendingRebuys: new Map(),
       idleStreak: new Map(),
       pendingForcedStandup: new Set(),
+      nextHandTimer: null,
+      nextHandAt: null,
+      settling: false,
     };
     runtime.set(roomId, r);
   }
@@ -193,6 +204,7 @@ function disposeRoomState(roomId: string): void {
   const r = runtime.get(roomId);
   if (!r) return;
   if (r.autoActionTimer) clearTimeout(r.autoActionTimer);
+  if (r.nextHandTimer) clearTimeout(r.nextHandTimer);
   runtime.delete(roomId);
 }
 
@@ -361,6 +373,63 @@ function rescheduleAutoAction(roomId: string): void {
   getRuntime(roomId).autoActionTimer = handle;
 }
 
+// ---- Auto next hand ----
+// The server owns this loop so the table keeps going when the room owner is
+// offline or their tab is asleep.
+const NEXT_HAND_DELAY_MS = 4_000;
+
+function cancelNextHand(roomId: string): void {
+  const r = runtime.get(roomId);
+  if (!r) return;
+  if (r.nextHandTimer) clearTimeout(r.nextHandTimer);
+  r.nextHandTimer = null;
+  r.nextHandAt = null;
+}
+
+function scheduleNextHand(roomId: string, delayMs: number): void {
+  cancelNextHand(roomId);
+  const r = getRuntime(roomId);
+  r.nextHandAt = Date.now() + delayMs;
+  r.nextHandTimer = setTimeout(() => {
+    cancelNextHand(roomId);
+    void autoStartNextHand(roomId, true).catch((err) => {
+      log.error({ err, roomId }, 'autoStartNextHand error');
+    });
+  }, delayMs);
+}
+
+function nextHandInMs(roomId: string): number | undefined {
+  const at = runtime.get(roomId)?.nextHandAt;
+  return at ? Math.max(0, at - Date.now()) : undefined;
+}
+
+// Deals the next hand if the room is sitting on a finished one. Pauses while
+// no player able to play is connected, so an abandoned table doesn't keep
+// blinding itself down; room:subscribe / room:join resume it. `announce`
+// tells the room why nothing is happening (e.g. someone needs to rebuy).
+async function autoStartNextHand(roomId: string, announce: boolean): Promise<void> {
+  const r = runtime.get(roomId);
+  if (getHand(roomId)?.phase !== 'ended') return;
+  if (r?.settling || r?.nextHandTimer) return;
+
+  const detail = await getRoomDetail(roomId);
+  if (!detail || detail.status === 'closed') return;
+  const playable = new Set(
+    detail.seats.filter((s) => s.chipsAtTable > 0).map((s) => s.userId),
+  );
+  const sockets = await io.in(roomChannel(roomId)).fetchSockets();
+  const anyoneHere = sockets.some((rs) => {
+    const u = rs.data.user as { userId: string } | undefined;
+    return !!u && playable.has(u.userId);
+  });
+  if (!anyoneHere) return;
+
+  const outcome = await startHandForRoom(roomId);
+  if (!outcome.ok && outcome.kind !== 'already-in-progress' && announce) {
+    io.to(roomChannel(roomId)).emit('room:error', { message: outcome.error });
+  }
+}
+
 // Called when a player's action deadline expires. Auto-check if legal, else fold.
 async function runAutoAction(roomId: string): Promise<void> {
   const hand = getHand(roomId);
@@ -433,18 +502,22 @@ async function broadcastAfterAction(
       players: hand.allInRevealPayload,
     });
   }
+  const newStreets = hand.history
+    .slice(historyLenBefore)
+    .filter((entry) => entry.kind === 'street');
+  if (ended && newStreets.length > 0) {
+    io.to(roomChannel(roomId)).emit('game:state', toRunoutState(hand, roomId));
+  }
   // A single action can fast-forward through several streets at once (e.g.
   // everyone's all-in before the river) — emit every street that got
   // revealed since this action started, not just whatever the final phase
   // happens to be, so the client never silently drops a board.
-  for (const entry of hand.history.slice(historyLenBefore)) {
-    if (entry.kind === 'street') {
-      io.to(roomChannel(roomId)).emit('game:street-log', {
-        phase: entry.phase,
-        cards: entry.cards,
-        trailingUserId: entry.trailingUserId,
-      });
-    }
+  for (const entry of newStreets) {
+    io.to(roomChannel(roomId)).emit('game:street-log', {
+      phase: entry.phase,
+      cards: entry.cards,
+      trailingUserId: entry.trailingUserId,
+    });
   }
   io.to(roomChannel(roomId)).emit('game:state', toPublicState(hand, roomId));
 
@@ -470,7 +543,7 @@ async function broadcastAfterAction(
     }
   }
 
-  if (ended) await handleHandEnded(roomId, hand);
+  if (ended) await handleHandEnded(roomId, hand, newStreets.length);
 
   rescheduleAutoAction(roomId);
 }
@@ -480,7 +553,27 @@ async function broadcastAfterAction(
 // lag) in any one of them must not stop the others from running. Both the
 // cash and tournament end paths broadcast game:ended so a frozen client
 // never gets stuck on the last in-progress state.
-async function handleHandEnded(roomId: string, hand: HandState): Promise<void> {
+// `runoutStreets` = streets the clients still have to flip before they show
+// the result; the next-hand countdown waits for that.
+async function handleHandEnded(
+  roomId: string,
+  hand: HandState,
+  runoutStreets: number,
+): Promise<void> {
+  const rt = getRuntime(roomId);
+  rt.settling = true;
+  try {
+    await settleEndedHand(roomId, hand, runoutStreets);
+  } finally {
+    rt.settling = false;
+  }
+}
+
+async function settleEndedHand(
+  roomId: string,
+  hand: HandState,
+  runoutStreets: number,
+): Promise<void> {
   try {
     await persistHandResult(roomId, chipsSnapshot(hand));
   } catch (err) {
@@ -545,11 +638,19 @@ async function handleHandEnded(roomId: string, hand: HandState): Promise<void> {
   } catch (err) {
     log.error({ err, roomId }, 'drainPendingForcedStandups error');
   }
+  // Skip if the room was torn down meanwhile (e.g. the last seated player was
+  // forced to stand up) — a timer here would outlive it.
+  if (getHand(roomId) === hand) {
+    // +1: the client also holds the final card for one beat.
+    const runoutMs = runoutStreets > 0 ? (runoutStreets + 1) * STREET_REVEAL_MS : 0;
+    scheduleNextHand(roomId, runoutMs + NEXT_HAND_DELAY_MS);
+  }
   // Always tell clients the hand ended, even if persistence above failed —
   // otherwise their UI stays frozen on the last in-progress state forever.
   io.to(roomChannel(roomId)).emit('game:ended', {
     roomId,
     result: result ?? undefined,
+    nextHandInMs: nextHandInMs(roomId),
   });
   try {
     await broadcastRoomDetail(roomId);
@@ -576,6 +677,9 @@ type StartHandOutcome =
 // the auto-resume-after-rebuy path below, so a room doesn't need the owner
 // to manually retry once a busted player has rebought in.
 async function startHandForRoom(roomId: string): Promise<StartHandOutcome> {
+  if (runtime.get(roomId)?.settling) {
+    return { ok: false, kind: 'already-in-progress', error: '上一手結算中' };
+  }
   const detail = await getRoomDetail(roomId);
   if (!detail) return { ok: false, kind: 'not-found', error: '房間不存在' };
   if (hasActiveHand(roomId)) {
@@ -612,6 +716,12 @@ async function startHandForRoom(roomId: string): Promise<StartHandOutcome> {
   // Cash rooms: fixed blinds. Tournament rooms: computed from the blind
   // clock (still level 1 / base blinds before the clock has started).
   const { smallBlind, bigBlind } = effectiveBlinds(detail);
+  // Re-check after the awaits above: the next-hand timer, the owner's button
+  // and a rebuy can all get here at once. No awaits from here to startHand.
+  if (hasActiveHand(roomId)) {
+    return { ok: false, kind: 'already-in-progress', error: '已在牌局中' };
+  }
+  cancelNextHand(roomId);
   const hand = startHand(
     roomId,
     playersWithChips.map((s) => ({
@@ -641,11 +751,11 @@ async function startHandForRoom(roomId: string): Promise<StartHandOutcome> {
   const startState = toPublicState(hand, roomId);
 
   // Public state → all subscribers (players + spectators). For a hand that's
-  // already over, start from an empty preflop board so the street-log events
-  // below can play out the runout.
+  // already over, start from the pre-payout runout view so the street-log
+  // events below can play it out.
   io.to(roomChannel(roomId)).emit(
     'game:started',
-    endedAtDeal ? { ...startState, phase: 'preflop', community: [] } : startState,
+    endedAtDeal ? toRunoutState(hand, roomId) : startState,
   );
 
   // game:action's broadcastAfterAction handles the normal mid-hand case; this
@@ -655,9 +765,11 @@ async function startHandForRoom(roomId: string): Promise<StartHandOutcome> {
       players: hand.allInRevealPayload,
     });
   }
+  let runoutStreets = 0;
   if (endedAtDeal) {
     for (const entry of hand.history) {
       if (entry.kind === 'street') {
+        runoutStreets += 1;
         io.to(roomChannel(roomId)).emit('game:street-log', {
           phase: entry.phase,
           cards: entry.cards,
@@ -680,7 +792,7 @@ async function startHandForRoom(roomId: string): Promise<StartHandOutcome> {
   // No action will ever arrive for this hand, so settle it here — otherwise
   // chips never persist and the room stays 'playing' forever.
   if (endedAtDeal) {
-    await handleHandEnded(roomId, hand);
+    await handleHandEnded(roomId, hand, runoutStreets);
     return { ok: true };
   }
 
@@ -725,6 +837,8 @@ io.on('connection', (socket) => {
     cb({ ok: true });
     await broadcastLobbyList();
     await broadcastRoomDetail(roomId);
+    // Sitting down may be what a stalled table was waiting for.
+    await autoStartNextHand(roomId, false);
   });
 
   socket.on('room:subscribe', async ({ roomId }) => {
@@ -748,7 +862,10 @@ io.on('connection', (socket) => {
         socket.emit('game:ended', {
           roomId,
           result: result ?? undefined,
+          nextHandInMs: nextHandInMs(roomId),
         });
+        // Resume a table that paused because every player was offline.
+        await autoStartNextHand(roomId, false);
       }
     }
   });
@@ -831,6 +948,10 @@ io.on('connection', (socket) => {
     // instead of making the owner click "開始牌局" again. Gated on at least
     // one prior hand so this never hijacks the room's very first hand start,
     // which the owner should still trigger explicitly.
+    // A running countdown will deal the next hand by itself — starting now
+    // would cut short everyone's look at the last result.
+    const rt = runtime.get(roomId);
+    if (rt?.nextHandTimer || rt?.settling) return;
     const priorHands = await countHandLogs(roomId);
     if (priorHands > 0) await startHandForRoom(roomId);
   });
@@ -866,6 +987,7 @@ io.on('connection', (socket) => {
       return cb({ ok: false, error: '目前有牌進行中,等本手結束再試' });
     }
     cancelAutoAction(roomId);
+    cancelNextHand(roomId);
     // S1: owner-triggered end — clearRoomState wipes hand + dealer rotation
     // + time bank. Losing dealer rotation across a manual owner-end is
     // acceptable (next hand is a fresh session anyway).
@@ -935,6 +1057,7 @@ io.on('connection', (socket) => {
     io.to(roomChannel(roomId)).emit('game:ended', {
       roomId,
       result: hand.endResult,
+      nextHandInMs: nextHandInMs(roomId),
     });
     // Patch the persisted HandLog so refreshed clients see the reveal too.
     const handLogId = runtime.get(roomId)?.lastHandLogId;

@@ -300,7 +300,7 @@ Server(server/src/auth.ts authMiddleware):
 | `game:action-log` | `ActionLogEntry` | `room:<id>` channel | 每次玩家 action 後推一筆(seat、name、phase、actionType、amount);client 累積成本手動作紀錄,`game:started` 時清空 |
 | `game:street-log` | `{phase, cards, trailingUserId?}` | `room:<id>` channel | 每次公共牌翻牌就推一筆,一次動作可能連續推好幾筆(all-in 跑池時一次翻完 flop+turn+river);client 直接 append 到本手歷史 + 播 `street` 音效,不靠 `gameState.phase` 推測(見 §11.25)。`trailingUserId` 只在 all-in 跑池時才會有值,用於 §11.26 的逐街動畫 + 河牌落後者高亮 |
 | `game:allin-reveal` | `{players: Array<{userId,name,holeCards}>}` | `room:<id>` channel | All-in 跑池開始時觸發一次,提前公開所有還在手牌裡的人的手牌(已無法再行動,不算洩密)。見 §11.26 |
-| `game:ended` | `{roomId, result?}` | `room:<id>` channel | 手牌自然結束時帶 `result`(winners + hole reveal + handRank);manual `game:end` 不帶 result 直接清狀態 |
+| `game:ended` | `{roomId, result?, nextHandInMs?}` | `room:<id>` channel | 手牌自然結束時帶 `result`(winners + hole reveal + handRank);manual `game:end` 不帶 result 直接清狀態。`nextHandInMs` = 伺服器多久後自動發下一手,沒排程就不帶(§11.32) |
 | `sticker:show` | `StickerEvent` | `room:<id>` channel | 有人送 emoji reaction;client 疊到全螢幕飛過的貼圖層(見 §11.22) |
 
 ### 7.2 Client → Server
@@ -533,9 +533,9 @@ Cleanup:下一手的 `startHand` 直接覆寫 `hands` 裡的舊手牌。房間�
 
 自然結束(fold-out 或 showdown)的 hand 不會立刻從 `hands` map 刪掉,保留為 `phase: 'ended'`,`endResult` 有 winners / reveals。目的:
 - 晚訂閱者(`room:subscribe`)還能看到剛結束的手牌結果
-- 客戶端顯示「XX 贏得 100」直到房主開下一手
+- 客戶端顯示「XX 贏得 100」直到下一手開始
 
-房主按「開始下一手」→ `startHand` 直接覆寫舊的 ended hand。手動 debug `game:end` 也會清掉。`hasActiveHand()` 排除 ended 狀態,確保 game:start 不會 reject。
+伺服器自動開下一手(§11.32)→ `startHand` 直接覆寫舊的 ended hand。手動 debug `game:end` 也會清掉。`hasActiveHand()` 排除 ended 狀態,確保 game:start 不會 reject。
 
 ### 11.16 手牌隱私
 
@@ -776,6 +776,18 @@ FOLD / ALL-IN 本來就有靠 `status` 算出來的持久標籤(不受這輪動�
 - 顏色:♠ 黑、♥ 紅、♦ **藍**、♣ **綠**(PokerStars 標準)
 - 因為 `CardView` / `InlineCard` 有 8 個 call site(有些包在 `SeatCard` / `HistoryList` 裡),避免 prop 一路傳,用 `FourColorContext` 在 `RoomPage` 頂層 provide,兩個 card 元件 `useContext` 讀
 - Header 加 `🎨 4色 / 🎨 2色` toggle 按鈕(mute 旁邊)
+
+### 11.32 伺服器自動開下一手 + all-in 結果延後顯示(2026-12-15 起)
+
+**自動開局**:原本由房主的瀏覽器倒數 4 秒後送 `game:start`,房主斷線全桌就停住。現在由 `index.ts` 的 `scheduleNextHand` 負責,client 只顯示倒數。
+
+- 每手結算完排程 4 秒後 `autoStartNextHand`;all-in 跑池時再加上翻牌動畫時間 `(街數 + 1) × STREET_REVEAL_MS`(常數在 `shared`,前後端共用)。
+- 沒有任何「就座且有籌碼」的玩家在線時**暫停**,避免沒人的桌子一直扣盲注;有人重新進房(`room:subscribe`)時恢復。
+- 有籌碼的人不足 2 位時停住並廣播原因;rebuy 或有人就座會自動接續,房主也會重新看到「開始牌局」。
+- 倒數期間 rebuy 不會提早開局。`RoomRuntimeState.settling` 在結算寫 DB 期間擋住開局;`startHandForRoom` 發牌前會再檢查一次,避免同時發兩手。
+- 第一手仍須由房主手動開始。
+
+**all-in 結果延後**:伺服器一次送完所有街與結果。client 用 `whenBoardSettled` 把會洩漏結果的更新(`ended` 狀態、牌型、`game:ended`、`room:detail`、`room:closed`)排到公共牌翻完後才套用。翻牌期間畫面用伺服器先送的 `toRunoutState`:底池與籌碼都是派彩前的數字,沒有人輪到行動。
 
 ---
 
