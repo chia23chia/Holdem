@@ -2,7 +2,7 @@
 
 Holdem 專案的深度參考文件。README 負責入門(如何啟動),本檔負責描述程式碼結構、契約與設計決策。有架構性變動(新事件、新 model、新 endpoint、新踩坑)才更新。
 
-最後更新:2026-07-30(新增 time_alert 音效)
+最後更新:2026-12-15(對照現行程式更新過時內容:migrate deploy、部署、socket 契約、房間生命週期;移除 DuckDNS token)
 
 ---
 
@@ -10,11 +10,11 @@ Holdem 專案的深度參考文件。README 負責入門(如何啟動),本檔負
 
 - **線上位置**:`https://alan-holdem.duckdns.org`(Oracle Free ARM,`217.142.252.51`,ubuntu 帳號)
 - **SSH**:`ssh -i ~/.ssh/id_rsa ubuntu@217.142.252.51`(私鑰在原機器 + trade-bot 部署機器,新機器要手動搬 `~/.ssh/id_rsa`)
-- **VM 專案位置**:`~/Holdem`(git clone 自 `https://github.com/chia23chia/Holdem.git`,已 pull 到 c42b897 之後的 commits — 見 git log)
+- **VM 專案位置**:`~/Holdem`(git clone 自 `https://github.com/chia23chia/Holdem.git`)
 - **VM 環境檔**:`~/Holdem/.env.prod`(chmod 600,不進版控;新機器**不需要**改這個,只有 VM 才有)
 - **共存**:同一台 VM 還跑著 trade-bot(systemd timer,不佔 port,無衝突)
 - **DB**:Postgres 16 in Docker(`holdem-postgres` container),資料 volume `holdem_postgres_data`
-- **DuckDNS token**(短期需要)`32f4f4bf-e479-4e3b-abba-a5f139123413`
+- **DuckDNS token**:不寫進文件;值在 VM 的 `.env.prod`(`DUCKDNS_TOKEN`),也可登入 duckdns.org 查
 
 ### 部署更新流程(新機器上手可跑)
 
@@ -40,7 +40,7 @@ docker compose -f docker-compose.prod.yml --env-file .env.prod logs -f --tail=50
 - ✅ Play-money 核心規則皆已定案並上線:正確 side-pot 分層、rebuy(歸零才能補 + chip-leader 上限捨 500 + 玩家自選金額)、broadcastAfterAction 容錯(防 lag 卡死整桌)、站起改「暫離」(seat 可為 null,籌碼保留,§11.17)、蓋牌者可 mid-hand 站起、閒置連續兩次自動代打強制站起(§11.28)
 - ✅ All-in 跑池體驗:side-pot 正確分池、公共牌逐街揭露動畫 + 落後者河牌高亮(§11.26)、街事件不再靠 client 猜測(§11.25)
 - ✅ 周邊功能:音效 cue(含 `.mp3` 優先 / `.wav` 佔位 fallback)、貼圖 reaction、聊天跑馬燈、即時戰績面板、座位即時動作回饋(過牌標籤 + bet 顏色,§11.27)、Google Sheets 自動同步結算(月曆式戰績表 + 人員分頁,§11.19)
-- ❌ 未做:Phase 3 lobby chat model 整理、雲端手牌 log 匯出(目前房間關閉即清)、跨房 chipsBalance 追蹤、錦標賽多桌/獎金分配/延遲報名
+- ❌ 未做:Phase 3 lobby chat model 整理、雲端手牌 log 匯出(目前房間關閉即清)、跨房 chipsBalance 追蹤(欄位保留,見 §11.18)、錦標賽多桌/獎金分配/延遲報名
 - 完整逐版本記錄見 `CHANGELOG.md`;本節只列「目前實際上線的狀態」,不是逐項變更史
 
 ### 已知踩過的坑(避免重蹈)
@@ -59,7 +59,7 @@ docker compose -f docker-compose.prod.yml --env-file .env.prod logs -f --tail=50
 
 私人朋友圈線上德州撲克;虛擬籌碼、無真錢。純 Web(不做 native)。UI 繁體中文,程式碼識別字用英文。單桌 2–10 人。含現金局與 SNG 錦標賽(Phase 4)。
 
-部署目標:單台 Oracle Cloud Free ARM VM(Osaka),Docker Compose + Caddy。開發用 Neon Postgres,正式環境自架 Postgres(Phase 5 決定)。
+部署目標:單台 Oracle Cloud Free ARM VM(Osaka),Docker Compose + Caddy。開發用 Neon Postgres,正式環境在同一台 VM 用 Docker 自架 Postgres。
 
 ---
 
@@ -70,7 +70,7 @@ Monorepo,pnpm workspaces。全 TypeScript + ESM。
 ```
 Holdem/
 ├── web/       # Next.js 14 App Router — UI、Auth.js、REST API
-├── server/    # 獨立 Node.js Socket.IO server — 大廳/房間即時通訊
+├── server/    # 獨立 Node.js Socket.IO server — 大廳/房間即時通訊 + 牌局引擎
 ├── shared/    # 跨 package TS 型別(Socket 事件、wire shape、Card)
 ├── db/        # Prisma schema + PrismaClient singleton
 ├── docker-compose.yml   # dev Postgres
@@ -93,8 +93,8 @@ shared ──(無依賴)
 | Package | Runtime | 用途 |
 |---|---|---|
 | `web` | Node(Next.js)+ Edge(僅 middleware) | UI、Auth.js、REST endpoint、socket-token 發放 |
-| `server` | Node(dev 用 tsx watch,prod 用 tsc→node) | Socket.IO server、lobby + room + chat + game(`hands.ts`、`deck.ts`) |
-| `shared` | —(只有型別) | Wire 型別(`ClientToServerEvents`、`RoomDetail`、`Card`、`HandStatePublic` …) |
+| `server` | Node(dev 用 tsx watch,prod 容器內直接跑 tsx) | Socket.IO server、lobby + room + chat + game(`hands.ts`、`deck.ts`) |
+| `shared` | 型別 + 純函式 | Wire 型別(`ClientToServerEvents`、`RoomDetail`、`Card`、`HandStatePublic` …)+ 前後端共用純函式(`computeSidePots`、`blindsForLevel`、`isHandLogData` …) |
 | `db` | Node | PrismaClient singleton、`Prisma` re-export、型別 re-export |
 
 ---
@@ -106,13 +106,13 @@ shared ──(無依賴)
 | 前端 | Next.js 14 (App Router) + React 18 + Tailwind 3 | lobby / room 都是 Client Component |
 | 後端 | Node.js + Socket.IO 4(long-lived process) | **不是 serverless** — Socket 握手 JWT 跨 process 靠 `SOCKET_JWT_SECRET` 一致 |
 | DB | PostgreSQL 16 | Dev:Neon(雲端)透過 `DATABASE_URL`;或本機 Docker `docker-compose up postgres` |
-| ORM | Prisma 5.22 | 用 `db push` 流程(無 migrations 目錄);schema 是唯一真相 |
+| ORM | Prisma 5.22 | `db/prisma/migrations/` + `prisma migrate deploy`(2026-10-20 起,不再用 `db push`);改 schema 必須 commit migration 檔,流程見 DEPLOY.md §6.1 |
 | 認證 | Auth.js v5(beta.22)+ Google provider | JWT session、Prisma adapter |
 | 牌力判定 | `pokersolver`(server 端) | Milestone 2.2 引入,無官方 types,自寫 `server/src/pokersolver.d.ts` ambient 宣告 |
 | 套件管理 | pnpm 11 workspaces | `pnpm-workspace.yaml` 明列 `allowBuilds` |
-| Runtime 工具 | `tsx watch`(server dev)、Next dev server | prod:`tsc` build + `node --env-file` |
-
-尚未引入:Caddy + Docker Compose 部署(Phase 5)。
+| Runtime 工具 | `tsx watch`(server dev)、Next dev server | prod:server 容器直接跑 `tsx src/index.ts`;web 用 `next build` 產物 |
+| 測試 | vitest(僅 server) | `pnpm --filter server test`,涵蓋 side pot / 盲注級距純函式;尚未接 CI |
+| 部署 | Docker Compose + Caddy(HTTPS) | Oracle Cloud ARM VM,見 DEPLOY.md |
 
 ---
 
@@ -150,7 +150,7 @@ Browser ─┬─ HTTP  ────────────► web (Next.js) :3
 | `email` | String? UNIQUE | ✓ | Google email |
 | `emailVerified` | DateTime? | ✓ | Auth.js 標準欄位 |
 | `image` | String? | ✓ | Google 頭像 URL |
-| `chipsBalance` | Int DEFAULT 10000 | | 桌外總籌碼 |
+| `chipsBalance` | Int DEFAULT 10000 | | 保留欄位,目前沒有程式讀寫(見 §11.18) |
 | `createdAt` | DateTime DEFAULT now() | | |
 
 關聯:`accounts[]`、`sessions[]`、`ownedRooms[]`(Room.RoomOwner)、`memberships[]`。
@@ -169,7 +169,7 @@ Browser ─┬─ HTTP  ────────────► web (Next.js) :3
 | `smallBlind` | Int DEFAULT 5 | |
 | `bigBlind` | Int DEFAULT 10 | 必須 ≥ 2× smallBlind |
 | `buyIn` | Int DEFAULT 1000 | 必須 ≥ 20× bigBlind |
-| `status` | Enum `waiting`/`playing`/`closed` | Phase 1 只會 `waiting` → `closed`;`playing` 是 Phase 2 |
+| `status` | Enum `waiting`/`playing`/`closed` | 發牌時設 `playing`、手牌結束回 `waiting`、關房 `closed`(見 §11.8) |
 | `sessionMinutes` | Int? | Session 長度(分),建房時由用戶選 30/60/90/120。目前 API 強制必填,schema 保留 nullable 給未來擴充 |
 | `sessionEndsAt` | DateTime? | 建房時 NULL(還沒開始);房主第一次按「開始牌局」時 server 寫入 `now + sessionMinutes`。之後不再更動。掃描器只掃 sessionEndsAt < now 且非 NULL 的房 |
 | `actionTimeoutSeconds` | Int DEFAULT 30 | 每人每手行動秒數,建房時由用戶選 15/30/60,整局固定不變。`game:start` 每次都從 Room 讀,client 不再傳 param(避免每手都問) |
@@ -198,7 +198,7 @@ Unique 約束:`(userId, roomId)`(同一玩家在同一房只能坐一個位)+ `(
   - 令 `leader` = 房內所有座位 `chipsAtTable` 的最大值(`Membership.aggregate` 即時算,不含 in-hand 尚未 persist 的籌碼)。
   - 上限 `cap` = `roundDownTo500(leader > room.buyIn ? leader : room.buyIn)`。例:leader=1999(> buyIn)→ cap=1500,可選 500/1000/1500;leader ≤ buyIn(通常代表原本的 chip leader 已經站起離桌把籌碼帶走)→ cap = buyIn 捨到 500,選最高檔會讓此人變成新的 chip leader。
   - `room:rebuy` payload 帶 `amount`,`rebuyChips` 驗證 `amount % 500 === 0 && amount > 0 && amount <= cap`,不符合直接回錯誤。
-- 判定完全在 `rebuyChips` 內,`room:rebuy` handler 兩條路徑(手牌中 queue / 手牌外立即)最終都會走到這裡。手牌中排隊時連同玩家當下選的金額一起存(`pendingRebuysByRoom: Map<userId, amount>`,同一人重複請求以最後一次為準),到手牌結束才用當時最新的 cap 重新驗證,若那時金額已不合法(例如其實沒歸零,或 cap 縮水了)就回錯誤、不會偷偷改金額或洗版報錯。
+- 判定完全在 `rebuyChips` 內,`room:rebuy` handler 兩條路徑(手牌中 queue / 手牌外立即)最終都會走到這裡。手牌中排隊時連同玩家當下選的金額一起存(該房 `RoomRuntimeState.pendingRebuys: Map<userId, amount>`,同一人重複請求以最後一次為準),到手牌結束才用當時最新的 cap 重新驗證,若那時金額已不合法(例如其實沒歸零,或 cap 縮水了)就回錯誤、不會偷偷改金額或洗版報錯。
 
 ### 5.4 HandLog(Milestone 2.6)
 
@@ -252,12 +252,13 @@ Retention:HandLog 在房間 `room:close`(session 到期、owner 關房、SNG 冠
 
 ```
 Browser(lobby / room 頁):
-  1. connectSocket() 呼叫 GET /api/socket-token
+  1. connectSocket() 開 io(SOCKET_URL, { auth: fn });每次連線(含自動重連)
+     auth fn 都重新呼叫 GET /api/socket-token,拿新的 token
   2. web/app/api/socket-token/route.ts:
       - await auth() → session.user.{id,name}(name 是最新 nickname,經 jwt callback DB 讀)
-      - jwt.sign({ sub: id, name }, SOCKET_JWT_SECRET, { algorithm: 'HS256', expiresIn: '5m' })
+      - jwt.sign({ sub: id, name }, SOCKET_JWT_SECRET, { algorithm: 'HS256', expiresIn: '60s' })
       - return { token }
-  3. io(SOCKET_URL, { auth: { token } })
+  3. auth fn 回傳 { token } 完成握手;取 token 失敗則斷開,交給 Socket.IO 自動重試
 Server(server/src/auth.ts authMiddleware):
   4. jwt.verify(token, SOCKET_JWT_SECRET, { algorithms: ['HS256'] }) → SocketTokenPayload
   5. socket.data.user = { userId: payload.sub, name: payload.name }
@@ -308,22 +309,25 @@ Server(server/src/auth.ts authMiddleware):
 |---|---|---|---|
 | `lobby:subscribe` | — | — | 加入 `lobby` channel、emit 初始 `lobby:rooms` |
 | `lobby:unsubscribe` | — | — | 離開 `lobby` channel |
-| `room:join` | `{roomId, seat?}` | `JoinRoomResult` | `seatUser`(扣 buyIn);`seat` 省略 = 自動找第一個空位;`seat` 給 = 指定座位(被佔會回錯誤) |
+| `room:join` | `{roomId, seat?}` | `JoinRoomResult` | `seatUser`(首次入座給 `room.buyIn` 籌碼,暫離後坐回沿用原籌碼;不動 chipsBalance);`seat` 省略 = 自動找第一個空位;`seat` 給 = 指定座位(被佔會回錯誤) |
 | `room:leave` | `{roomId}` | — | **僅離開 socket channel**;座位/Membership/chipsAtTable **不動**(session 內可回來繼續)。真的要退出座位要 `room:standup` |
 | `room:subscribe` | `{roomId}` | — | 加入 `room:<id>` 當觀戰(不需要 membership)、emit `room:detail` |
-| `room:standup` | `{roomId}` | — | Unseat(刪 Membership,play money 模式**不退回**任何餘額),保留訂閱變觀戰;手牌進行中拒絕;若空房自動關閉。不依賴 socket-local 狀態,DB Membership 為準 |
-| `room:rebuy` | `{roomId, amount}` | `GameActionResult` | 僅 `chipsAtTable === 0` 時允許;`amount` 由玩家選(500 的倍數,見 §5.3.1 上限公式),寫入 `chipsAtTable` + `totalBuyIn`。手牌**中** queue 到 `pendingRebuysByRoom` map(存玩家選的金額);`broadcastAfterAction ended` 時 drain 進 DB(逐一重新驗證資格 + 金額,不合法則回錯誤、不套用);手牌**外**立即寫入 DB + 廣播,並嘗試自動接續開下一手(見 `startHandForRoom`) |
-| `room:close` | `{roomId}` | `CloseRoomResult` | `ownerCloseRoom`(驗權 + 全部退籌 + status=closed)、廣播 `room:closed` |
+| `room:standup` | `{roomId}` | — | 現金局:暫離(`seat` 設 null,Membership 與籌碼保留);錦標賽:淘汰(§11.20)。保留訂閱變觀戰;手牌進行中只有已蓋牌者可站起(§11.17);若已無人就座則自動關房。不依賴 socket-local 狀態,DB Membership 為準 |
+| `room:rebuy` | `{roomId, amount}` | `GameActionResult` | 僅 `chipsAtTable === 0` 時允許;`amount` 由玩家選(500 的倍數,見 §5.3.1 上限公式),寫入 `chipsAtTable` + `totalBuyIn`。手牌**中** queue 到該房 `RoomRuntimeState.pendingRebuys`(存玩家選的金額);`broadcastAfterAction ended` 時 drain 進 DB(逐一重新驗證資格 + 金額,不合法則回錯誤、不套用);手牌**外**立即寫入 DB + 廣播,並嘗試自動接續開下一手(見 `startHandForRoom`) |
+| `room:close` | `{roomId}` | `CloseRoomResult` | `ownerCloseRoom`(驗權 + 刪除全部 Membership + status=closed;手牌進行中拒絕)、廣播 `room:closed` |
 | `game:start` | `{roomId}` | `GameActionResult` | 只有房主;server 從 Room 讀 `actionTimeoutSeconds`;只發手牌給**有籌碼**(`chipsAtTable > 0`)的就座玩家(≥2 人,否則回錯誤並廣播全房);0 籌碼玩家該手坐山觀虎鬥、廣播 `game:started` + 私人 `game:hole` |
-| `game:end` | `{roomId}` | `GameActionResult` | 房主 debug;強制清掉 hand state、廣播 `game:ended`(不帶 result) |
+| `game:end` | `{roomId}` | `GameActionResult` | 只有房主;**手牌進行中拒絕**(避免已下注籌碼沒入帳),其餘時候清掉 hand state、廣播 `game:ended`(不帶 result) |
 | `game:action` | `{roomId, action}` | `GameActionResult` | 當前輪到的玩家送 fold / check / call / raise{amount} / all-in;server 更新 HandState、廣播 `game:state`;若手牌結束則存 chips 到 Membership + 廣播 `game:ended` {result} + 新的 `room:detail` |
+| `game:time-bank` | `{roomId}` | ack | 當前玩家啟用 time bank 延長本回合,見 §11.30 |
 | `game:show-cards` | `{roomId}` | — | 手牌結束後任何曾在該手的玩家(含 fold 者)自願秀牌;server 更新 `endResult.revealedHoles` 加該人的手牌 + handRank(重複呼叫或已被揭露 no-op),再次廣播 `game:ended` {result 更新} |
 | `chat:send` | `{roomId\|null, text}` | — | Sanitize、emit `chat:message` 到房間或大廳 |
 | `sticker:send` | `{roomId, emoji}` | — | 送 emoji reaction(白名單見 `STICKER_EMOJIS`);per-user 3s cooldown,超頻直接丟掉不回錯,見 §11.22 |
 
+**入口驗證與限流**(2026-10-20 起):`room:join`、`room:rebuy`、`game:action`、`chat:send`、`sticker:send` 的 payload 先過 zod schema(`server/src/schemas.ts`)。Per-user 每 10 秒上限:`room:join` 5、`room:rebuy` 3、`game:action` 5、`game:time-bank` 2、`chat:send` 10;超過時 `chat:send` 直接丟棄,其餘回錯誤。
+
 ### 7.3 Disconnect 清理
 
-`socket.on('disconnect')` 如果有 `seatedRoomId` 就呼叫 `handleLeave`。因為 client 端 cleanup 也會 emit `room:leave`(在 `useEffect` return 裡),所以 `unseatUser` **必須 idempotent** — 用 `deleteMany` + 只在 `count === 1` 才退籌實作。
+`disconnect` 只寫 log,**不 unseat**:座位與 `chipsAtTable` 留在 DB,重連後接續。手牌中輪到斷線者時,由 `runAutoAction` 的 deadline 自動 check/fold(見 §11.17)。
 
 ---
 
@@ -335,15 +339,15 @@ Server(server/src/auth.ts authMiddleware):
 |---|---|---|---|---|
 | GET/POST | `/api/auth/[...nextauth]` | — | Auth.js handlers(signin、callback、session、csrf) | Auth.js 標準 |
 | GET | `/api/auth/session` | — | 當前 session;JWT callback 觸發(DB 讀 nickname) | `{user:{id,name,...}}` or `{}` |
-| GET | `/api/socket-token` | ✓ | 簽 5 分鐘 JWT 給 socket 握手 | `{token}` |
+| GET | `/api/socket-token` | ✓ | 簽 60 秒 JWT 給 socket 握手 | `{token}` |
 | GET | `/api/rooms` | — | 列出開放房間(waiting/playing) | `{rooms: RoomSummary[]}` |
-| POST | `/api/rooms` | ✓ | 建房(驗證名字、盲注、buyIn、sessionMinutes ∈ {30,60,90,120}、actionTimeoutSeconds ∈ {15,30,60},皆必填預設 30) | `{id}` 201 |
+| POST | `/api/rooms` | ✓ | 建房(驗證名字、盲注、buyIn、sessionMinutes、actionTimeoutSeconds 等,見 §8.1);per-user 30 秒 cooldown,太頻繁回 429 | `{id}` 201 |
 | PATCH | `/api/user/nickname` | ✓ | 改暱稱(trim、≤100 字元、唯一) | `{nickname}` / 409 撞名 |
-| GET | `/api/rooms/:id/hands` | ✓ | 該房間的 HandLog 歷史(newest first, limit 200) | `{hands: [{id, handNumber, startedAt, endedAt, data}]}` |
+| GET | `/api/rooms/:id/hands` | ✓ | 該房間的 HandLog 歷史(newest first, limit 200);**僅該房成員**,否則 403 | `{hands: [{id, handNumber, startedAt, endedAt, data}]}` |
 
 ### 8.1 驗證規則
 
-- 建房:`name` 非空 ≤40 字元、`2 ≤ maxPlayers ≤ 10`、`bigBlind ≥ 2×smallBlind`、`buyIn ≥ 20×bigBlind`、`sessionMinutes` 必填 ∈ {30,60,90,120}(預設 30)、`actionTimeoutSeconds` 必填 ∈ {15,30,60}(預設 30)
+- 建房:`roomType` ∈ {cash, tournament}(預設 cash)、`name` 非空(超過 40 字元截斷)、`2 ≤ maxPlayers ≤ 10`、`bigBlind ≥ 2×smallBlind`、`buyIn ≥ 20×bigBlind`、`sessionMinutes` ∈ {30,60,90,120}(僅現金局,預設 30)、`blindLevelMinutes` ∈ {5,10,15,20}(僅錦標賽,預設 15)、`actionTimeoutSeconds` ∈ {15,30,60}(預設 30)
 - 暱稱:trim 後非空、≤100 字元(DB 防呆硬上限);不做內容過濾(朋友圈);DB unique index → 撞名回 409
 
 ---
@@ -359,23 +363,24 @@ Server(server/src/auth.ts authMiddleware):
                 (無 membership、不扣 buyIn)
                 ↓  emit room:detail
 
-[選座就坐]    socket room:join {seat?} → seatUser tx:檢查 status、
-                座位、buyIn;扣 chipsBalance;insert Membership
+[選座就坐]    socket room:join {seat?} → seatUser tx:檢查 status、座位;
+                首次入座 insert Membership(chipsAtTable = buyIn),
+                暫離後坐回則沿用原籌碼
                 ↓  廣播 lobby:room-updated + room:detail
 
-[站起]        socket room:standup → unseatUser tx(退籌 + 刪 Membership);
+[站起]        socket room:standup → 現金局 unseatUser(seat 設 null,
+                Membership 與籌碼保留);錦標賽 eliminateStandingPlayer;
                 保留訂閱(仍是觀戰);
-                ↓  finalizeRoomState → 空房:closeRoom + room:closed,
+                ↓  現金局 finalizeRoomState → 已無人就座:closeRoom + room:closed,
                    否則:廣播 lobby + detail
 
-[玩家離開]    socket room:leave(或 disconnect)→ handleLeave:
-                unseatUser(退籌)+ 離開 room channel;
-                ↓  finalizeRoomState(同 standup)
+[玩家離開]    socket room:leave(或 disconnect)→ 只離開 room channel;
+                座位、Membership、籌碼都不動
 
-[房主關房]    socket room:close → ownerCloseRoom tx:
-                驗證 ownerId;若 status=playing 拒絕;
-                先 snapshot memberships(給結算用)然後
-                全部 Membership 退籌 + 刪除;status=closed
+[房主關房]    socket room:close → 先 snapshot memberships(給結算用),
+                再 ownerCloseRoom tx:驗證 ownerId;
+                若 status=playing 拒絕;刪除全部 Membership;status=closed
+                ↓  teardownRoom:清記憶體狀態 + 刪 HandLog
                 ↓  廣播 room:closed {settlement}(結算 modal → lobby)
                 ↓  廣播 lobby:room-removed
 
@@ -387,16 +392,16 @@ Server(server/src/auth.ts authMiddleware):
 [Session 到期] server setInterval 30s 掃描 sessionEndsAt < now(且非 NULL):
                 有手牌進行中 → 跳過(等手牌結束下一次掃到);
                 否則 → systemCloseRoomWithSettlement:
-                  snapshot + 退籌 + 刪除 + status=closed;
+                  snapshot + 刪除 Membership + status=closed;
                 ↓  廣播 room:closed {settlement, reason: 'session-expired'}
                 ↓  廣播 lobby:room-removed
 
-[Phase 2]     牌局開始 → status=waiting → playing → 手牌結束再回 waiting
+[每一手]      發牌時 status: waiting → playing,手牌結束回 waiting
 ```
 
-**併發保證**:`seatUser` / `unseatUser` / `ownerCloseRoom` 全部包在 `prisma.$transaction`。`unseatUser` 與 `ownerCloseRoom` 用 `deleteMany` 做 idempotent(併發的 `room:leave` + `disconnect` 常見;dev 環境 React strict mode double-mount 也會觸發)。
+**併發保證**:`seatUser` / `unseatUser` / `ownerCloseRoom` 全部包在 `prisma.$transaction`,且 `unseatUser`(`updateMany` 設 null)與 `ownerCloseRoom`(`deleteMany`)都是 idempotent,重複呼叫安全。
 
-**空房規則**:任何 unseat 完發現 0 個剩餘 membership 的路徑 → 房間關閉 + 所有訂閱者(含觀戰者)收到 `room:closed`。封裝在 `finalizeRoomState(roomId, empty)`。
+**空房規則**:任何 unseat 完發現已無人就座(`seat` 全為 null)的路徑 → 房間關閉 + 所有訂閱者(含觀戰者)收到 `room:closed`。封裝在 `finalizeRoomState(roomId, empty)`。
 
 ---
 
@@ -418,7 +423,7 @@ Server(server/src/auth.ts authMiddleware):
   - [x] **Milestone 2.4** — 行動超時 auto-action:server 每次輪到新玩家算 `deadline = now + Room.actionTimeoutSeconds*1000`,寫進 `HandState.deadline` 廣播;server 用 `setTimeout` 綁 deadline,到期沒動作就自動 check(可過的話)或 fold;client 依 deadline tick 顯示座位卡 + ActionBar 剩餘秒數(<=5s 變紅);cancel 時機:每次 action / 街轉換 / hand 結束 / 房間關 / 系統關房 |
   - [x] **Milestone 2.5** — Session 內座位/籌碼持久化 + Room.status 互鎖:
     - **`room:leave` 不 unseat**、**`disconnect` 不 unseat**(手牌中 auto-fold 靠 deadline 機制,手牌後 chipsAtTable 保留)。玩家關 tab / 換分頁 / 掉線後,座位跟 chipsAtTable 都留著,回同房會拿回原座位跟籌碼
-    - 唯二會退籌的路徑:`room:standup`(手牌後,自願站起)/ session-end settlement(auto-close 或 owner-close)
+    - 當時設計是站起與 session 結算會退籌;現行 play-money 模式都不退籌,站起改為暫離(§11.17、§11.18)
     - `Room.status` 在 `game:start` 成功後 flip 成 `playing`,`broadcastAfterAction ended` / `game:end` debug 後 flip 回 `waiting`。`ownerCloseRoom` 在 `playing` 時拒絕(必須等手牌結束)
     - `standup` 不再依賴 socket-local `seatedRoomId`,以 DB Membership 為準,支援 fresh socket 重連後站起
     - **未做**:「XX 斷線中」座位 UI 提示、mid-hand `standup` 允許(仍拒絕,要等手牌結束)
@@ -428,8 +433,8 @@ Server(server/src/auth.ts authMiddleware):
 - [x] **Phase 5** — UI 打磨 + Oracle VPS 部署(Docker Compose + Caddy)
   - [x] 部署 artefacts:`Dockerfile.web` / `Dockerfile.server` / `docker-compose.prod.yml` / `Caddyfile` / `.env.prod.example` / `DEPLOY.md`
     - Web:multi-stage,build 時 bake `NEXT_PUBLIC_SOCKET_URL`
-    - Server:直接跑 `tsx src/index.ts`(避開 workspace TS 解析),進 container 前先 `prisma db push --accept-data-loss`
-    - Caddy:反向代理 `alan-holdem.duckdns.org` → `web:3000`(Next.js)+ `/socket.io/*` → `server:3001`;auto SSL(Let's Encrypt)
+    - Server:直接跑 `tsx src/index.ts`(避開 workspace TS 解析),啟動時先 `prisma migrate deploy`,失敗則不開機
+    - Caddy:反向代理 `alan-holdem.duckdns.org` → `web:3000`(Next.js)+ `/socket.io/*` → `server:3001`;`/tohoku/` 提供 Travle 靜態筆記(2026-12-11 起);auto SSL(Let's Encrypt)
     - Postgres:同 network,`postgres:5432`
     - DuckDNS 更新器 sidecar 每 5 min ping token 保持 DNS
   - [x] **實際部署到 VM** — 已上線 `https://alan-holdem.duckdns.org`,持續用 §Handoff 快照的「部署更新流程」滾動更新
@@ -449,19 +454,19 @@ Middleware 跑在 Edge;Prisma 在那邊會爆。解法是 split-config(`auth.con
 
 ### 11.3 Idempotent unseat
 
-Client cleanup 同時 emit `room:leave` 和 `socket.disconnect()`,dev 環境 React strict mode 又會 double-mount。`unseatUser` 必須容忍雙呼叫。實作:`deleteMany({where:{id}})`,只在 `count === 1` 才退籌(輸掉 race 的那邊看到 0 就跳過退籌;贏的那邊剛好退一次)。
+`unseatUser` 必須容忍重複呼叫(連點、多分頁、閒置強制站起與手動站起撞在一起)。實作:`updateMany` 把 `seat` 設 null,第二次呼叫結果不變。Play-money 模式沒有退籌,不會有重複退款問題。
 
 ### 11.4 Windows 上 Prisma DLL 被鎖
 
-`prisma db push` 會 regenerate client,如果有 Node process 在跑抓著 `query_engine-windows.dll.node`,就會 EPERM 失敗。解法:先停 dev server 再 push,或殺掉後跑 `pnpm --filter @holdem/db exec prisma generate`。
+`prisma migrate dev`(以及 `generate`)會 regenerate client,如果有 Node process 在跑抓著 `query_engine-windows.dll.node`,就會 EPERM 失敗。解法:先停 dev server 再跑,或殺掉後跑 `pnpm --filter @holdem/db exec prisma generate`。
 
 ### 11.5 db package env 解析
 
-`prisma db push` 從 `db/` 執行;Prisma CLI 只讀 `db/.env`,不會往上找 workspace root 或 `server/.env`。`db/.env` 是 `server/.env` 的複本(同一個 `DATABASE_URL`)。如果之後換 URL,兩個都要換。
+Prisma 指令從 `db/` 執行;Prisma CLI 只讀 `db/.env`,不會往上找 workspace root 或 `server/.env`。`db/.env` 是 `server/.env` 的複本(同一個 `DATABASE_URL`)。如果之後換 URL,兩個都要換。
 
 ### 11.6 獨立 Socket.IO(非 serverless)
 
-Game server 必須 long-lived — Socket.IO 在 `socket.data.user` + `subscribedRoomId` + `seatedRoomId` 持有 per-connection 狀態。這排除 serverless 部署,也是 prod 計劃選「Oracle VPS」的主因。
+Game server 必須 long-lived — Socket.IO 在 `socket.data.user` + `subscribedRoomId` 持有 per-connection 狀態,牌局狀態也在 process 記憶體(§11.9)。這排除 serverless 部署,也是 prod 選 Oracle VPS 的主因。
 
 ### 11.7 房主權限 server 端驗證
 
@@ -469,31 +474,32 @@ Game server 必須 long-lived — Socket.IO 在 `socket.data.user` + `subscribed
 
 ### 11.8 `Room.status = 'playing'` 互鎖
 
-Phase 1 永遠不會設 `playing`。Phase 2 必須在手牌開始時設、結束時清。`ownerCloseRoom` 在 `playing` 時會拒絕關房 → 忘記清 flag = 孤兒房。也跟 `seatUser` 有關(目前允許 `playing` 中加入 — Phase 2 要決定要 gate 還是延到下一手)。
-
-**Milestone 2.1 例外**:房主 `game:start` **不會**設 `Room.status = 'playing'`。理由:demo slice 還沒有結束手牌的邏輯,如果現在真的切狀態,房主忘記結束就永久卡住。狀態互鎖延到 Milestone 2.5。
+`startHandForRoom` 發牌時設 `playing`,手牌結束(`handleHandEnded`)或 `game:end` 設回 `waiting`。`ownerCloseRoom` 在 `playing` 時會拒絕關房,所以改動手牌結束流程時**不能漏掉清 flag**,否則房主無法關房。`seatUser` 允許 `playing` 中加入,新玩家從下一手開始發牌。
 
 ### 11.9 Hand state 只在記憶體
 
-`server/src/hands.ts` 有兩張 Map 存在記憶體:
+`server/src/hands.ts` 有三張 Map 存在記憶體:
 - `hands: Map<roomId, HandState>` — 進行中的手牌(deck + hole cards + community + dealerSeat)
 - `lastDealerByRoom: Map<roomId, number>` — 上一手的 dealer seat,用來輪換下一手 button
+- `timeBankByRoom: Map<roomId, Map<userId, ms>>` — 每人剩餘 time bank(§11.30)
 
-兩張表都跟 server process 一起死。副作用:
+`server/src/index.ts` 另有 `runtime: Map<roomId, RoomRuntimeState>`,放自動行動計時器、待處理 rebuy、閒置次數、待強制站起名單等。
+
+這些都跟 server process 一起死。副作用:
 - 手牌途中 server 重啟 → 手牌消失,所有玩家看到牌局結束
 - `game:start` 沒辦法恢復,房主要再按一次
 - 重啟後 dealer 輪換從 seat 1 重來
 - 晚訂閱者(在 `game:start` 之後進來)靠 `room:subscribe` 補收(server 會補 emit `game:started` + `game:hole`),但僅限 process 還活著
 
-Cleanup:`endHand(roomId)` 只清當前 hand(保留 dealer 記憶方便下一手輪換)。`clearRoomState(roomId)` 兩張都清 — 房間本身要拆時才呼叫(`ownerCloseRoom` 或 `finalizeRoomState` 空房)。
+Cleanup:下一手的 `startHand` 直接覆寫 `hands` 裡的舊手牌。房間拆除時走 `teardownRoom`,由 `clearRoomState(roomId)` 清 `hands.ts` 的三張表、`disposeRoomState(roomId)` 清 `runtime`。
 
-DB 持久化延到 Milestone 2.5(斷線寬限)才做。
+進行中的手牌不寫 DB;每手結束後的籌碼(`Membership.chipsAtTable`)與手牌紀錄(`HandLog`)才會落地。
 
 ### 11.10 Session 到期用 polling,不用 per-room 計時器
 
 `server/src/index.ts` 用 `setInterval(scanExpiredSessions, 30_000)` + 啟動時掃一次。相對於 per-room `setTimeout` 的優點:
 - 撐得住 server 重啟(`sessionEndsAt` 在 DB,下一次掃就會找到)
-- 手牌進行中的房會被跳過(`hasHand(roomId)`),下一次(`game:ended` 之後)再掃到就關(最多延遲 30s)
+- 手牌進行中的房會被跳過(`hasActiveHand(roomId)`),下一次(`game:ended` 之後)再掃到就關(最多延遲 30s)
 - 朋友圈 scale overhead 忽略不計
 
 如果一手牌拖過 session 到期後 30s 才結束,關房會延到那次 tick,可接受。
@@ -502,11 +508,13 @@ DB 持久化延到 Milestone 2.5(斷線寬限)才做。
 
 ### 11.11 結算 snapshot 的順序
 
-`SettlementSummary.players` 必須在 memberships 被退籌刪除**之前**建好。在 `room:close` handler 是 `snapshotSeatedPlayers()` 先,然後才 `ownerCloseRoom()`。系統自動關房則靠 `systemCloseRoomWithSettlement()` 在同一個 transaction 做 snapshot + 退籌 + 刪除。之後若重構把這順序打亂,結算會變空。
+`SettlementSummary.players` 必須在 memberships 被刪除**之前**建好。在 `room:close` handler 是 `snapshotSeatedPlayers()` 先,然後才 `ownerCloseRoom()`。系統自動關房則靠 `systemCloseRoomWithSettlement()` 在同一個 transaction 做 snapshot + 刪除。之後若重構把這順序打亂,結算會變空。
 
 ### 11.12 Round-close 用 `toAct: Set<idx>` 模型(非 last-aggressor)
 
 早期實作用「action 回到 lastAggressor 就關輪」的判斷,BB preflop 選項會誤判(BB 就是初始 lastAggressor,everyone limp 後 BB check 就會誤以為輪未結束)。改成:每街初始把所有 active 玩家丟進 `hand.toAct: Set<number>`,每次 action 完 `delete` 掉;若是完整加注,重新把「除加注者外所有 active」丟回 `toAct`;`toAct.size === 0` 表示這街收盤。這符合標準德撲規則(含 BB 選項、all-in-for-less 不 reopen)。
+
+**盲注就 all-in 的情況**(2026-12-15 修正):`startHand` 只有在「剩下能行動的人都不欠跟注」時才直接跑完公共牌,否則仍讓他選擇跟注或棄牌。大盲籌碼不足時,其他人仍要跟滿一個大盲。若發牌當下就跑到結束(例如單挑小盲 all-in),不會再有任何 action 觸發結算,所以由 `startHandForRoom` 直接補送街事件並呼叫 `handleHandEnded`。
 
 ### 11.13 pokersolver 沒官方 types
 
@@ -527,7 +535,7 @@ DB 持久化延到 Milestone 2.5(斷線寬限)才做。
 - 晚訂閱者(`room:subscribe`)還能看到剛結束的手牌結果
 - 客戶端顯示「XX 贏得 100」直到房主開下一手
 
-房主按「開始下一手」→ `game:start` handler 先 `endHand(roomId)` 清掉再 `startHand`。手動 debug `game:end` 也會清掉。`hasActiveHand()` 排除 ended 狀態,確保 game:start 不會 reject。
+房主按「開始下一手」→ `startHand` 直接覆寫舊的 ended hand。手動 debug `game:end` 也會清掉。`hasActiveHand()` 排除 ended 狀態,確保 game:start 不會 reject。
 
 ### 11.16 手牌隱私
 
@@ -684,13 +692,13 @@ FOLD / ALL-IN 本來就有靠 `status` 算出來的持久標籤(不受這輪動�
 **規則**:同一位玩家「因逾時被 server 自動代打」連續兩次(中間沒有任何一次是自己真的點按鈕),就強制站起——現金局比照 §11.17 的暫離規則(`seat` 設回 `null`,籌碼保留,可隨時坐回來);錦標賽比照 §11.20 的淘汰規則(視同主動站起 = 淘汰,`chipsAtTable` 歸零、記錄名次)。任何一次「真的自己按按鈕」的動作都會把這個連續計數歸零。
 
 **Server(`index.ts`)**:
-- `idleStreakByRoom: Map<roomId, Map<userId, number>>` 記錄「連續」被 `runAutoAction` 代打的次數,**跨手牌保留**(不是每手歸零)——因為要抓的是「這人根本不在電腦前」,不是「這手剛好沒空」,folded 就沒有下一次可以行動,只有下一手才能再犯規。`game:action` handler(真的收到玩家點擊)跟 `room:standup`(玩家自己站起)都會呼叫 `resetIdleStreak` 歸零。
+- `RoomRuntimeState.idleStreak: Map<userId, number>`(每房一份) 記錄「連續」被 `runAutoAction` 代打的次數,**跨手牌保留**(不是每手歸零)——因為要抓的是「這人根本不在電腦前」,不是「這手剛好沒空」,folded 就沒有下一次可以行動,只有下一手才能再犯規。`game:action` handler(真的收到玩家點擊)跟 `room:standup`(玩家自己站起)都會呼叫 `resetIdleStreak` 歸零。
 - `runAutoAction` 每次代打後 `bumpIdleStreak`,達到 `AUTO_ACTION_STANDUP_THRESHOLD`(= 2)就觸發強制站起。用當次送出的 `action.type` 判斷(不是讀 mutate 後的 `cur.status`,避免 TS narrowing 誤報,而且語意上更直接):
   - 代打結果是 `fold` → 這位玩家已經蓋牌,跟 §11.17 允許蓋牌者 mid-hand 站起是同一個安全前提,直接呼叫共用的 `forceStandUp(roomId, userId)`。
-  - 代打結果是 `check`(還在牌局裡、狀態仍是 `active`)→ 現在站起會把還在場上的玩家拉走,不安全,改成 `queuePendingForcedStandup` 排進 `pendingForcedStandupByRoom: Map<roomId, Set<userId>>`,等 `broadcastAfterAction` 偵測到這手結束(`ended` 分支)時,跟既有的 `drainPendingRebuys` 同一個位置呼叫 `drainPendingForcedStandups` 套用——這個時間點手牌已經結束,站起絕對安全,而且早於 client 有機會請求開下一手,沒有 race。
+  - 代打結果是 `check`(還在牌局裡、狀態仍是 `active`)→ 現在站起會把還在場上的玩家拉走,不安全,改成 `queuePendingForcedStandup` 排進 `RoomRuntimeState.pendingForcedStandup: Set<userId>`,等 `broadcastAfterAction` 偵測到這手結束(`ended` 分支)時,跟既有的 `drainPendingRebuys` 同一個位置呼叫 `drainPendingForcedStandups` 套用——這個時間點手牌已經結束,站起絕對安全,而且早於 client 有機會請求開下一手,沒有 race。
 - `forceStandUp(roomId, userId)` 是從原本寫在 `room:standup` handler 裡的邏輯抽出來的共用函式(現金局呼叫 `unseatUser` + `finalizeRoomState`;錦標賽呼叫 `eliminateStandingPlayer`,賽事因此結束的話一路 teardown 到 `room:closed`),`room:standup` handler 現在只保留「牌局進行中必須已蓋牌才能站起」的權限檢查,實際動作呼叫同一個函式——手動站起跟被強制站起走的是完全相同的一條路徑,行為保證一致。
-- `resetIdleStreak` 除了清 `idleStreakByRoom`,也會順便清掉 `pendingForcedStandupByRoom` 裡對這個人排的隊——同一手裡如果先被排進強制站起佇列(check 觸發),後來又真的自己動作了一次(證明人回來了),那筆排隊會被取消,不會等到手牌結束還被莫名其妙站起來。
-- `idleStreakByRoom` / `pendingForcedStandupByRoom` 在所有既有的「房間狀態整個清掉」的地方(`finalizeRoomState`、`broadcastAfterAction` 的錦標賽結束分支、`forceStandUp` 的錦標賽結束分支、`room:close`)都比照 `pendingRebuysByRoom` 一起 `.delete(roomId)`,避免長期掛著空房間的殘留資料。
+- `resetIdleStreak` 除了清 `RoomRuntimeState.idleStreak`,也會順便清掉 `RoomRuntimeState.pendingForcedStandup` 裡對這個人排的隊——同一手裡如果先被排進強制站起佇列(check 觸發),後來又真的自己動作了一次(證明人回來了),那筆排隊會被取消,不會等到手牌結束還被莫名其妙站起來。
+- 這些欄位都在該房的 `RoomRuntimeState` 裡,房間拆除時由 `disposeRoomState(roomId)` 一次清掉,避免長期掛著空房間的殘留資料。
 
 **已知簡化**:被強制站起的玩家目前沒有專屬的提示訊息(例如「你因閒置太久被移出座位」)——房間的 `room:detail` 會照常廣播座位變化,前端看得到自己的座位變空,但沒有額外解釋原因;之後有需要再補。
 
@@ -795,16 +803,17 @@ FOLD / ALL-IN 本來就有靠 `status` 算出來的持久標籤(不受這輪動�
 | `SOCKET_JWT_SECRET` | 要跟 web 一致 — server 用它驗 Socket 握手 JWT(pin HS256) |
 | `GOOGLE_SHEETS_SA_KEY` | 選填,見 §11.19。Service account JSON 金鑰整份 base64 編碼成一行 |
 | `GOOGLE_SHEETS_SPREADSHEET_ID` | 選填,見 §11.19。留空則整個 Sheets 同步功能自動關閉 |
+| `DEV_USER_ID` / `DEV_FEE_PERCENT` | 選填,月分頁手續費結算區塊,見 §11.19 |
 
 ### 12.3 `db/.env`
 
-`server/.env` 的複本,給 `prisma db push` / `prisma generate` 用。Prisma CLI 只讀 `DATABASE_URL`。
+`server/.env` 的複本,給 `prisma migrate dev` / `prisma generate` 用。Prisma CLI 只讀 `DATABASE_URL`。
 
 ### 12.4 Root `.env`(只給 Docker Compose)
 
 | 變數 | 用途 |
 |---|---|
-| `POSTGRES_USER` / `POSTGRES_PASSWORD` / `POSTGRES_DB` / `POSTGRES_PORT` | 本機 Postgres 走 `pnpm db:up`(用 Neon 時可忽略) |
+| `POSTGRES_USER` / `POSTGRES_PASSWORD` / `POSTGRES_DB` / `POSTGRES_PORT` | 本機 Postgres 走 `docker compose up -d postgres`(用 Neon 時可忽略) |
 
 ---
 
@@ -815,8 +824,9 @@ FOLD / ALL-IN 本來就有靠 `status` 算出來的持久標籤(不受這輪動�
 | `pnpm dev` | `pnpm -r --filter=web --filter=server dev` | 兩個服務並行 |
 | `pnpm dev:web` | 只跑 web | 隔離除錯 web |
 | `pnpm dev:server` | 只跑 server | 隔離除錯 socket server |
-| `pnpm db:push` | `prisma db push` | 把 schema.prisma sync 到 DB(不產生 migration file) |
+| `pnpm db:push` | `prisma db push` | **不要用於 prod**,也不要拿來改 schema;schema 變動用 `prisma migrate dev --name xxx`(DEPLOY.md §6.1) |
 | `pnpm db:generate` | `prisma generate` | 重新產生 PrismaClient(型別過期時修) |
 | `pnpm db:studio` | `prisma studio` | GUI browser at :5555 |
 | `pnpm typecheck` | `-r typecheck` | 全 package tsc --noEmit |
-| `pnpm build` | `-r build` | Compile server + web(prod artifact) |
+| `pnpm build` | `-r build` | Build 各 package(prod 的 server 容器不吃這個產物,直接跑 tsx) |
+| `pnpm --filter server test` | `vitest run` | 跑 server 單元測試 |
